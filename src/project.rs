@@ -55,12 +55,23 @@ mod tests{
     }
 }
 
-/** Обычная десятичная запись; сохраняет малые ненулевые значения. */
+/// Компактная математическая запись только для отображения.
+/// В файлах данных сохраняются исходные числовые значения.
 pub fn decimal(v:f64)->String{
     if !v.is_finite(){return "не определено".into();}
     if v==0.0{return "0".into();}
-    let digits=if v.abs()<1e-5{(5.0-v.abs().log10().floor()) as usize}else{6};
-    let s=format!("{v:.digits$}");
-    let s=s.trim_end_matches('0').trim_end_matches('.');
-    if s=="-0"{"0".into()}else{s.to_owned()}
+    if v.abs()<0.00001 || v.abs()>=1_000_000.0{
+        // Форматирование Rust устойчиво даже для субнормальных f64.
+        let scientific=format!("{v:.6e}");
+        if let Some((mantissa,exponent))=scientific.split_once('e'){
+            let mantissa=mantissa.trim_end_matches('0').trim_end_matches('.');
+            let superscript:String=exponent.chars().map(|c|match c{
+                '-'=>'⁻','+'=>'⁺','0'=>'⁰','1'=>'¹','2'=>'²','3'=>'³','4'=>'⁴',
+                '5'=>'⁵','6'=>'⁶','7'=>'⁷','8'=>'⁸','9'=>'⁹',_=>c
+            }).collect();
+            return format!("{mantissa} × 10{superscript}");
+        }
+    }
+    let s=format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
