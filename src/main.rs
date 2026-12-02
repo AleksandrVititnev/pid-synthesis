@@ -4,6 +4,8 @@ use egui_plot::{Line, Plot, PlotPoints, VLine, HLine, Legend};
 use pid_synthesis::{parse, scan, Candidate, Settings, ScanPoint};
 use pid_synthesis::frequency::{response, FrequencyPoint};
 use std::time::Instant;
+use pid_synthesis::project::{encode,decode,spectrum,validate};
+use std::io::Write;
 use pid_synthesis::experiments::{EXAMPLES, settings};
 use pid_synthesis::stability::{hurwitz, margins, Hurwitz, Margins};
 use pid_synthesis::resources::{memory, Memory};
@@ -21,6 +23,7 @@ struct App {
     stability: Vec<(String,Result<Hurwitz,String>,Option<Result<Margins,String>>)>,
     memory_before: Option<Memory>, memory_after: Option<Memory>,
     export_path:String, export_status:String,
+    project_path:String, project_status:String, export_kind:usize, log_frequency:bool,
     error: String, elapsed: f64, tab: Tab, revision: u64,
     calculated: Option<(String,String,Settings)>, log_time: bool,
 }
@@ -28,7 +31,7 @@ impl Default for App {
     fn default() -> Self {
         Self { b:"1".into(), a:"1; 3; 2".into(),
             s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
-            samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,export_path:"synthesis.csv".into(),export_status:String::new(),error:String::new(),elapsed:0.0,
+            samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,export_path:"synthesis.csv".into(),export_status:String::new(),project_path:"parameters.pid".into(),project_status:String::new(),export_kind:0,log_frequency:false,error:String::new(),elapsed:0.0,
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
 }
@@ -40,7 +43,7 @@ impl App {
         self.export_status.clear();self.samples.clear(); self.result.clear(); self.frequency.clear(); self.error.clear();
         self.original=None; self.optimized.clear(); self.time_errors.clear();
         self.calculated=None; self.revision=self.revision.wrapping_add(1);
-        let input=parse(&self.b).and_then(|b|parse(&self.a).map(|a|(b,a)));
+        let input=validate(&self.b,&self.a,self.s).and_then(|_|parse(&self.b)).and_then(|b|parse(&self.a).map(|a|(b,a)));
         match input {
             Ok((b,a)) => {
                 self.calculated=Some((self.b.clone(),self.a.clone(),self.s));
@@ -76,8 +79,74 @@ impl App {
         self.elapsed=t.elapsed().as_secs_f64();
         self.memory_after=memory();
     }
+    fn save_project(&self)->Result<(),String>{
+        let data=encode(&self.b,&self.a,self.s)?;
+        std::fs::write(&self.project_path,data).map_err(|e|e.to_string())
+    }
+    fn load_project(&mut self)->Result<(),String>{
+        let file=std::fs::File::open(&self.project_path).map_err(|e|e.to_string())?;
+        use std::io::Read;
+        let mut data=String::new();
+        file.take(65537).read_to_string(&mut data).map_err(|e|e.to_string())?;
+        if data.len()>65536{return Err("Файл параметров слишком большой".into());}
+        let (b,a,s)=decode(&data)?;
+        self.b=b;self.a=a;self.s=s;self.preset=None;
+        self.calculate();
+        Ok(())
+    }
+    fn results_current(&self)->bool{
+        self.calculated.as_ref().is_some_and(|(b,a,s)|b==&self.b && a==&self.a &&
+            [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step]==[self.s.gain,self.s.phase_deg,self.s.c1,self.s.start,self.s.end,self.s.step])
+    }
+    fn export_selected(&self)->Result<(),String>{
+        if !self.results_current(){return Err("Выполните расчёт для текущих параметров".into());}
+        if self.export_kind==0{return self.export_csv(&self.export_path);}
+        let path=&self.export_path;
+        let number=|v:f64|if v.is_finite(){v.to_string()}else{String::new()};
+        let opt=|v:Option<f64>|v.map_or(String::new(),number);
+        let mut out=Vec::<u8>::new();
+        let result:std::io::Result<()>= (||{
+            match self.export_kind{
+                1=>{
+                    writeln!(out,"omega;real;imag;amplitude;phase_deg;db")?;
+                    for p in self.frequency.iter().flatten(){
+                        writeln!(out,"{};{};{};{};{};{}",p.omega,p.real,p.imag,p.amplitude,number(p.phase_deg),number(p.db))?;
+                    }
+                }
+                2=>{
+                    writeln!(out,"system;t;step;impulse_regular")?;
+                    for (name,r) in self.responses(){
+                        for (h,w) in r.step.iter().zip(&r.impulse){
+                            writeln!(out,"{};{};{};{}",name,h[0],h[1],w[1])?;
+                        }
+                    }
+                }
+                _=>{
+                    writeln!(out,"system;stable;omega;kp;ki;kd;t_min;t_max;overshoot_est;settling;overshoot_actual;final_value;eta;gamma;mu;stiffness;direct;elapsed_s;working_set_bytes;peak_working_set_bytes")?;
+                    let (t,o)=self.best();
+                    for (name,r) in self.responses(){
+                        let c=match name{"min t"=>t,"min σ"=>o,_=>None};
+                        let sp=self.stability.iter().find(|(label,_,_)|label==name).and_then(|(_,h,_)|h.as_ref().ok()).and_then(|h|spectrum(&h.poles));
+                        let mut fields=vec![name.to_owned(),r.stable.to_string()];
+                        fields.extend([c.map(|c|c.omega),c.map(|c|c.pid.kp),c.map(|c|c.pid.ki),c.map(|c|c.pid.kd),c.map(|c|c.lower),c.map(|c|c.upper),c.map(|c|c.overshoot),r.settling,r.overshoot,r.final_value,sp.map(|s|s.eta),sp.map(|s|s.gamma),sp.map(|s|s.mu),sp.map(|s|s.stiffness),Some(r.direct),Some(self.elapsed)].into_iter().map(opt));
+                        fields.push(self.memory_after.map_or(String::new(),|m|m.current.to_string()));
+                        fields.push(self.memory_after.map_or(String::new(),|m|m.peak.to_string()));
+                        writeln!(out,"{}",fields.join(";"))?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        result.map_err(|e|e.to_string())?;
+        std::fs::write(path,out).map_err(|e|e.to_string())
+    }
+    fn responses(&self)->Vec<(&str,&TimeResponse)>{
+        let mut rows=Vec::new();
+        if let Some((_,r))=&self.original{rows.push(("Исходный объект",r));}
+        for (label,_,r) in &self.optimized{rows.push((label.as_str(),r));}
+        rows
+    }
     fn export_csv(&self,path:&str)->Result<(),String>{
-        use std::io::Write;
         if self.samples.is_empty(){return Err("Сначала выполните расчёт синтеза".into());}
         let file=std::fs::File::create(path).map_err(|e|e.to_string())?;
         let mut out=std::io::BufWriter::new(file);
@@ -121,6 +190,9 @@ impl App {
                 match h{
                     Ok(h)=>{
                         ui.label(if h.uncertain{"Критерий Гурвица: неопределённый результат / возможная граница"}else if h.stable{"Критерий Гурвица: устойчива"}else{"Критерий Гурвица: не устойчива асимптотически"});
+                        if let Some(s)=spectrum(&h.poles){
+                            ui.label(format!("η = {}; γ = {}; μ = {}; γ/η = {}",decimal(s.eta),decimal(s.gamma),decimal(s.mu),decimal(s.stiffness)));
+                        }
                         let spectral=h.poles.iter().all(|z|z.re.is_finite()&&z.im.is_finite()&&z.re < -1e-9);
                         ui.label(if spectral{"По полюсам: устойчива"}else{"По полюсам: нет подтверждения асимптотической устойчивости"});
                         Plot::new(("poles",label,self.revision)).height(220.0).data_aspect(1.0)
@@ -202,6 +274,16 @@ impl App {
     }
     fn comparison(&self,ui:&mut egui::Ui){
         for e in &self.time_errors {ui.colored_label(egui::Color32::LIGHT_RED,e);}
+        let rows=self.responses();
+        if !rows.is_empty(){
+            ui.heading("Сводная таблица показателей качества");
+            egui::Grid::new("quality_summary").striped(true).show(ui,|ui|{
+                ui.strong("Система");ui.strong("h(∞)");ui.strong("tу, с");ui.strong("σ, %");ui.end_row();
+                for (name,r) in rows{
+                    ui.label(name);ui.label(optional(r.final_value));ui.label(optional(r.settling));ui.label(optional(r.overshoot));ui.end_row();
+                }
+            });
+        }
         if self.optimized.is_empty(){ui.label("Нет рассчитанных замкнутых систем.");return;}
         let (t,o)=self.best();
         for (label,tf,r) in &self.optimized{
@@ -268,7 +350,9 @@ impl App {
             ("overshoot","Оценка перерегулирования, %",|c|c.overshoot,false),
         ];
         let (t,o)=self.best();
-        let opt=t.zip(o).map(|(t,o)|(t.omega,o.omega));
+        let x=|w:f64|if self.log_frequency{w.log10()}else{w};
+        let axis=if self.log_frequency{"lg(ω / рад/с)"}else{"ω, рад/с"};
+        let opt=t.zip(o).map(|(t,o)|(x(t.omega),x(o.omega)));
         ui.label("Коэффициенты регулятора по всем вычислимым частотам (включая отклонённые варианты)");
         let coefficients:[(&str,fn(&pid_synthesis::Pid)->f64);2]=[("Kп",|p|p.kp),("Kд",|p|p.kd)];
         let cols=if ui.available_width()>=600.0 {2} else {1};
@@ -277,11 +361,11 @@ impl App {
                 for (cell,(name,get)) in columns.iter_mut().zip(chunk.iter().copied()){
                     let mut segments=Vec::new();let mut current=Vec::new();
                     for p in &self.samples{
-                        if let Some(pid)=p.pid{current.push([p.omega,get(&pid)]);}
+                        if let Some(pid)=p.pid{current.push([x(p.omega),get(&pid)]);}
                         else if !current.is_empty(){segments.push(std::mem::take(&mut current));}
                     }
                     if !current.is_empty(){segments.push(current);}
-                    chart(cell,("all_coeff",name,self.revision),name,"ω, рад/с",segments,opt);
+                    chart(cell,("all_coeff",name,self.revision,self.log_frequency),name,axis,segments,opt);
                 }
             });
         }
@@ -293,17 +377,19 @@ impl App {
                 for (cell,(id,label,f,is_time)) in columns.iter_mut().zip(chunk.iter().copied()) {
                     let log=self.log_time && is_time;
                     let mut segments=Vec::new();let mut current:Vec<[f64;2]>=Vec::new();
+                    let mut previous:Option<f64>=None;
                     for c in &self.result {
-                        if current.last().is_some_and(|p|c.omega-p[0]>step*1.5) {
+                        if previous.is_some_and(|p|c.omega-p>step*1.5) && !current.is_empty() {
                             segments.push(std::mem::take(&mut current));
                         }
+                        previous=Some(c.omega);
                         let y=f(c);let y=if log {y.log10()}else{y};
-                        if y.is_finite(){current.push([c.omega,y]);}
+                        if y.is_finite(){current.push([x(c.omega),y]);}
                         else if !current.is_empty(){segments.push(std::mem::take(&mut current));}
                     }
                     if !current.is_empty(){segments.push(current);}
                     let label=if log {format!("{label} (lg)")}else{label.to_owned()};
-                    chart(cell,(id,self.revision,log),&label,"ω, рад/с",segments,opt);
+                    chart(cell,(id,self.revision,log,self.log_frequency),&label,axis,segments,opt);
                 }
             });
             ui.add_space(8.0);
@@ -391,7 +477,7 @@ impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.heading("Частотно-аналитический синтез ПИД-регулятора");
-            ui.label("Версия 0.5 — эксперименты и аудит");
+            ui.label("Версия 0.6 — сохранение и экспорт");
         });
         egui::SidePanel::left("parameters").resizable(true).default_width(330.0).min_width(290.0).show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
@@ -440,10 +526,30 @@ impl eframe::App for App {
                 }else if self.calculated.is_some(){ui.small("Данные о памяти недоступны.");}
                 self.results(ui);
                 ui.separator();
-                ui.label("Экспорт частотного перебора (CSV)");
+                ui.collapsing("Файл параметров",|ui|{
+                    ui.text_edit_singleline(&mut self.project_path);
+                    ui.horizontal(|ui|{
+                        if ui.button("Сохранить").clicked(){
+                            self.project_status=match self.save_project(){Ok(())=>"Параметры сохранены".into(),Err(e)=>e};
+                        }
+                        if ui.button("Загрузить").clicked(){
+                            self.project_status=match self.load_project(){Ok(())=>"Параметры загружены".into(),Err(e)=>e};
+                        }
+                    });
+                    ui.label(&self.project_status);
+                });
+                ui.label("Экспорт результатов (CSV)");
+                let kinds=["Частотный перебор","Частотные характеристики","Временные характеристики","Итоговые показатели"];
+                egui::ComboBox::from_id_salt("export_kind").selected_text(kinds[self.export_kind]).show_ui(ui,|ui|{
+                    for (i,label) in kinds.iter().enumerate(){
+                        if ui.selectable_label(self.export_kind==i,*label).clicked(){
+                            self.export_kind=i;self.export_path=["synthesis.csv","frequency.csv","time.csv","summary.csv"][i].into();
+                        }
+                    }
+                });
                 ui.text_edit_singleline(&mut self.export_path);
-                if ui.add_enabled(!self.samples.is_empty(),egui::Button::new("Сохранить CSV")).clicked(){
-                    self.export_status=match self.export_csv(&self.export_path){
+                if ui.add_enabled(self.results_current() && match self.export_kind{0=>!self.samples.is_empty(),1=>!self.frequency.is_empty(),_=>self.original.is_some()||!self.optimized.is_empty()},egui::Button::new("Сохранить CSV")).clicked(){
+                    self.export_status=match self.export_selected(){
                         Ok(())=>format!("Сохранено: {}",self.export_path),
                         Err(e)=>format!("Ошибка: {e}"),
                     };
@@ -464,6 +570,7 @@ impl eframe::App for App {
             if self.tab==Tab::Synthesis {
                 ui.horizontal(|ui|{
                     ui.checkbox(&mut self.log_time,"Логарифм времени");
+                    ui.checkbox(&mut self.log_frequency,"Логарифм частоты");
                     ui.colored_label(egui::Color32::from_rgb(90,200,120),"min t");
                     ui.colored_label(egui::Color32::from_rgb(245,170,80),"min σ");
                 });
