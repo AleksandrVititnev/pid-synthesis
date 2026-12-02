@@ -36,6 +36,18 @@ impl Default for App {
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
 }
+/// Предлагаем последнее имя и существующую родительскую папку.
+fn file_dialog(path:&str,title:&str,filter:&str,extension:&str)->rfd::FileDialog{
+    let path=std::path::Path::new(path);
+    let mut dialog=rfd::FileDialog::new().set_title(title).add_filter(filter,&[extension]);
+    if let Some(parent)=path.parent().filter(|p|p.is_dir()){
+        dialog=dialog.set_directory(parent);
+    }
+    if let Some(name)=path.file_name().and_then(|n|n.to_str()){
+        dialog=dialog.set_file_name(name);
+    }
+    dialog
+}
 impl App {
     fn calculate(&mut self) {
         self.memory_before=memory();
@@ -571,11 +583,17 @@ impl eframe::App for App {
                 ui.collapsing("Файл параметров",|ui|{
                     ui.text_edit_singleline(&mut self.project_path);
                     ui.horizontal(|ui|{
-                        if ui.button("Сохранить").clicked(){
-                            self.project_status=match self.save_project(){Ok(())=>"Параметры сохранены".into(),Err(e)=>e};
+                        if ui.button("Сохранить…").clicked(){
+                            if let Some(path)=file_dialog(&self.project_path,"Сохранить параметры","Параметры PID","pid").save_file(){
+                                self.project_path=path.to_string_lossy().into_owned();
+                                self.project_status=match self.save_project(){Ok(())=>format!("Сохранено: {}",self.project_path),Err(e)=>e};
+                            }
                         }
-                        if ui.button("Загрузить").clicked(){
-                            self.project_status=match self.load_project(){Ok(())=>"Параметры загружены".into(),Err(e)=>e};
+                        if ui.button("Загрузить…").clicked(){
+                            if let Some(path)=file_dialog(&self.project_path,"Загрузить параметры","Параметры PID","pid").pick_file(){
+                                self.project_path=path.to_string_lossy().into_owned();
+                                self.project_status=match self.load_project(){Ok(())=>"Параметры загружены".into(),Err(e)=>e};
+                            }
                         }
                     });
                     ui.label(&self.project_status);
@@ -590,21 +608,35 @@ impl eframe::App for App {
                     }
                 });
                 ui.text_edit_singleline(&mut self.export_path);
-                if ui.add_enabled(self.results_current() && match self.export_kind{0=>!self.samples.is_empty(),1=>!self.frequency.is_empty(),_=>self.original.is_some()||!self.optimized.is_empty()},egui::Button::new("Сохранить CSV")).clicked(){
-                    self.export_status=match self.export_selected(){
-                        Ok(())=>format!("Сохранено: {}",self.export_path),
-                        Err(e)=>format!("Ошибка: {e}"),
-                    };
+                if ui.add_enabled(self.results_current() && match self.export_kind{0=>!self.samples.is_empty(),1=>!self.frequency.is_empty(),_=>self.original.is_some()||!self.optimized.is_empty()},egui::Button::new("Сохранить CSV…")).clicked(){
+                    if let Some(path)=file_dialog(&self.export_path,"Сохранить результаты","Таблица CSV","csv").save_file(){
+                        self.export_path=path.to_string_lossy().into_owned();
+                        self.export_status=match self.export_selected(){
+                            Ok(())=>format!("Сохранено: {}",self.export_path),
+                            Err(e)=>format!("Ошибка: {e}"),
+                        };
+                    }
                 }
                 ui.small("Путь относительно рабочей папки или абсолютный. Существующий файл будет перезаписан.");
                 ui.label(&self.export_status);
                 ui.separator();
                 ui.collapsing("Пакет эксперимента",|ui|{
                     ui.text_edit_singleline(&mut self.bundle_path);
+                    if ui.button("Выбрать родительскую папку…").clicked(){
+                        let current=std::path::Path::new(&self.bundle_path);
+                        let name=current.file_name().and_then(|n|n.to_str()).unwrap_or("experiment").to_owned();
+                        let mut dialog=rfd::FileDialog::new().set_title("Выберите папку для размещения эксперимента");
+                        if let Some(parent)=current.parent().filter(|p|p.is_dir()){
+                            dialog=dialog.set_directory(parent);
+                        }
+                        if let Some(folder)=dialog.pick_folder(){
+                            self.bundle_path=folder.join(name).to_string_lossy().into_owned();
+                        }
+                    }
                     if ui.add_enabled(self.results_current()&&!self.samples.is_empty(),egui::Button::new("Сохранить весь эксперимент")).clicked(){
                         self.bundle_status=match self.export_bundle(){Ok(())=>format!("Сохранено: {}",self.bundle_path),Err(e)=>e};
                     }
-                    ui.small("Новая папка: параметры, четыре CSV и notes.txt. Существующая папка не перезаписывается.");
+                    ui.small("Выберите родительскую папку и задайте имя новой папки эксперимента. Существующая папка не перезаписывается.");
                     ui.label(&self.bundle_status);
                 });
             });
