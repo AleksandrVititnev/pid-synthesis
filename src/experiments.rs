@@ -36,3 +36,27 @@ mod tests{
         assert_eq!(r.candidates.len(),9773);
     }
 }
+
+#[cfg(test)]
+mod integration_tests{
+    use super::*;
+    use crate::{parse,scan,project::spectrum,stability::hurwitz,time_response::{simulate,closed_loop}};
+    #[test] fn full_experiment_pipeline(){
+        for e in EXAMPLES{
+            let a=parse(e.denominator).unwrap();
+            let scan=scan(&[1.0],&a,settings()).unwrap();
+            for c in [scan.candidates.iter().min_by(|a,b|a.upper.total_cmp(&b.upper)).unwrap(),
+                      scan.candidates.iter().min_by(|a,b|a.overshoot.total_cmp(&b.overshoot)).unwrap()]{
+                let tf=closed_loop(&[1.0],&a,c.pid);
+                let h=hurwitz(&tf.a).unwrap();
+                assert!(h.poles.iter().all(|z|z.re<0.0),"{}",e.label);
+                let sp=spectrum(&h.poles).unwrap();
+                assert!((3.0/sp.eta-c.upper).abs()<1e-8*c.upper.max(1.0));
+                let r=simulate(&tf).unwrap();
+                assert!(r.stable);
+                assert!((r.final_value.unwrap()-1.0).abs()<1e-8);
+                assert!(r.step.iter().all(|p|p[1].is_finite()));
+            }
+        }
+    }
+}
