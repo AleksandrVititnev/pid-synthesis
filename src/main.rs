@@ -465,7 +465,8 @@ mod display_tests{
 fn metrics(ui:&mut egui::Ui,r:&TimeResponse){
     ui.label(if r.stable{"Устойчивая система"}else{"Нет асимптотической устойчивости"});
     ui.label(format!("h(∞): {}; tу, с: {}; σ, %: {}",optional(r.final_value),optional(r.settling),optional(r.overshoot)));
-    ui.small(format!("Численная оценка по сетке: Δt = {:.6} с; горизонт {:.3} с",r.step[1][0],r.horizon));
+    let (min_dt,max_dt)=r.step.windows(2).map(|p|p[1][0]-p[0][0]).fold((f64::INFINITY,0.0_f64),|(lo,hi),v|(lo.min(v),hi.max(v)));
+    ui.small(format!("Численная оценка: шаг от {} до {} с; горизонт {} с; точек {}",decimal(min_dt),decimal(max_dt),decimal(r.horizon),r.step.len()));
     if r.stable && r.settling.is_none(){ui.small("Время установления не подтверждено на расчётном интервале или нулевой диапазон изменения.");}
 }
 fn time_plot(ui:&mut egui::Ui,id:impl std::hash::Hash,label:&str,r:&TimeResponse,impulse:bool){
