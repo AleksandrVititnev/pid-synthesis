@@ -272,7 +272,7 @@ impl App {
                 if let Some(m)=m{
                     ui.separator();ui.strong("Классические запасы разомкнутой системы W(s)R(s)");
                     if let Some((_,_,s))=&self.calculated{
-                        ui.label(format!("Задано: λ = {:.5}; φ = {:.5}°; диапазон ω: {:.5}–{:.5} рад/с",s.gain,s.phase_deg,s.start,s.end));
+                        ui.label(format!("Задано: λ = {}; φ = {}°; диапазон ω: {}–{} рад/с",decimal(s.gain),decimal(s.phase_deg),decimal(s.start),decimal(s.end)));
                     }
                     match m{
                         Ok(m)=>{
@@ -456,10 +456,14 @@ mod display_tests{
     #[test]
     fn decimal_notation(){
         assert_eq!(decimal(360.0),"360");
-        assert_eq!(decimal(0.00000012),"0.00000012");
+        assert_eq!(decimal(0.00000012),"1.2 × 10⁻⁷");
+        assert_eq!(decimal(2.23408e-26),"2.23408 × 10⁻²⁶");
+        assert_eq!(decimal(-0.000001),"-1 × 10⁻⁶");
+        assert_eq!(decimal(f64::from_bits(1)),"4.940656 × 10⁻³²⁴");
+        assert_eq!(decimal(0.00001),"0.00001");
         assert_eq!(decimal(-0.0),"0");
         assert_eq!(decimal(1.25),"1.25");
-        assert_eq!(decimal(1e12),"1000000000000");
+        assert_eq!(decimal(1e12),"1 × 10¹²");
     }
 }
 fn metrics(ui:&mut egui::Ui,r:&TimeResponse){
@@ -472,7 +476,7 @@ fn metrics(ui:&mut egui::Ui,r:&TimeResponse){
 fn time_plot(ui:&mut egui::Ui,id:impl std::hash::Hash,label:&str,r:&TimeResponse,impulse:bool){
     ui.group(|ui|{
         ui.strong(label);
-        if impulse && r.direct!=0.0{ui.small(format!("Дополнительно присутствует δ(t) с коэффициентом {:.5}",r.direct));}
+        if impulse && r.direct!=0.0{ui.small(format!("Дополнительно присутствует δ(t) с коэффициентом {}",decimal(r.direct)));}
         let points=if impulse{&r.impulse}else{&r.step};
         Plot::new(id).height(240.0).width(ui.available_width()).x_axis_label("t, с").show(ui,|p|{
             p.line(Line::new(PlotPoints::from(points.clone())));
@@ -556,10 +560,10 @@ impl eframe::App for App {
                     }
                 }
                 if let Some(m)=self.memory_after{
-                    ui.label(format!("Рабочий набор после расчёта: {:.2} МиБ",m.current as f64/1048576.0));
-                    ui.label(format!("Пик за жизнь процесса: {:.2} МиБ",m.peak as f64/1048576.0));
+                    ui.label(format!("Рабочий набор после расчёта: {} МиБ",decimal(m.current as f64/1048576.0)));
+                    ui.label(format!("Пик за жизнь процесса: {} МиБ",decimal(m.peak as f64/1048576.0)));
                     if let Some(b)=self.memory_before{
-                        ui.label(format!("Изменение рабочего набора: {:+.2} МиБ",(m.current as f64-b.current as f64)/1048576.0));
+                        ui.label(format!("Изменение рабочего набора: {} МиБ",decimal((m.current as f64-b.current as f64)/1048576.0)));
                     }
                 }else if self.calculated.is_some(){ui.small("Данные о памяти недоступны.");}
                 self.results(ui);
