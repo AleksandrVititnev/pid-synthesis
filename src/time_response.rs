@@ -42,11 +42,30 @@ pub fn simulate(tf:&Transfer)->Result<TimeResponse,String>{
     if poles.iter().any(|z|!z.re.is_finite()||!z.im.is_finite()){return Err("Не удалось найти полюса".into());}
     let stable=poles.iter().all(|z|z.re < -1e-9);
     let alpha=poles.iter().map(|z|z.re).fold(f64::NEG_INFINITY,f64::max);
-    let rate=poles.iter().map(|z|z.norm()).fold(0.0,f64::max);
     let horizon=if stable{(16.0/(-alpha)).min(1e6)}else if alpha>1e-9{(8.0/alpha).min(100.0)}else{20.0};
-    let count=((horizon*rate*30.0).ceil().max(2000.0)) as usize;
-    if count>200_000{return Err("Слишком большой разброс масштабов времени: требуется более 200000 точек".into());}
-    let dt=horizon/count as f64;
+    // Кусочно-равномерная сетка: быстрые затухающие моды требуют малого
+    // шага только в начале. После 40 постоянных времени их экспонента
+    // подавлена до exp(-40); это эвристика, а не строгая оценка остатка.
+    let cutoff=|z:&num_complex::Complex64|if z.re < -1e-9 {(40.0/(-z.re)).min(horizon)}else{horizon};
+    let mut ends:Vec<f64>=poles.iter().map(cutoff).collect();
+    ends.push(horizon);
+    ends.sort_by(f64::total_cmp);
+    ends.dedup();
+    let mut segments=Vec::new();
+    let mut start=0.0;
+    let mut count=0usize;
+    for end in ends{
+        if end<=start{continue;}
+        let rate=poles.iter().filter(|z|cutoff(z)>start).map(|z|z.norm()).fold(0.0,f64::max);
+        let required=((end-start)*(30.0*rate).max(2000.0/horizon)).ceil().max(1.0);
+        if !required.is_finite()||required>200_000.0 || count+required as usize>200_000{
+            return Err("Даже неравномерная сетка требует более 200000 интервалов: длительные быстрые колебания".into());
+        }
+        let intervals=required as usize;
+        segments.push((start,end,intervals));
+        count+=intervals;
+        start=end;
+    }
     let mut padded=vec![0.0;n+1];
     for (i,v) in b.iter().enumerate(){padded[n+1-b.len()+i]=v/a[0];}
     let direct=padded[0];
@@ -55,17 +74,22 @@ pub fn simulate(tf:&Transfer)->Result<TimeResponse,String>{
     for i in 0..n-1{m[(i,i+1)]=1.0;}
     for j in 0..n{m[(n-1,j)]=-a[n-j]/a[0];}
     m[(n-1,n)]=1.0;
-    let e=(m*dt).exp();
     let mut x=DVector::<f64>::zeros(n+1);x[n]=1.0;
     let mut impulse=DVector::<f64>::zeros(n+1);impulse[n-1]=1.0;
     let mut steps=Vec::with_capacity(count+1);let mut impulses=Vec::with_capacity(count+1);
-    for i in 0..=count{
-        let t=i as f64*dt;
-        let y=direct+(0..n).map(|j|c[j]*x[j]).sum::<f64>();
-        let w=(0..n).map(|j|c[j]*impulse[j]).sum::<f64>();
-        if !y.is_finite()||!w.is_finite(){return Err("Переполнение при расчёте отклика".into());}
-        steps.push([t,y]);impulses.push([t,w]);
-        if i<count{x=&e*x;impulse=&e*impulse;}
+    steps.push([0.0,direct]);impulses.push([0.0,c[n-1]]);
+    for (start,end,intervals) in segments{
+        let dt=(end-start)/intervals as f64;
+        let e=(&m*dt).exp();
+        if e.iter().any(|v|!v.is_finite()){return Err("Переполнение матричной экспоненты".into());}
+        for i in 1..=intervals{
+            x=&e*x;impulse=&e*impulse;
+            let t=if i==intervals{end}else{start+i as f64*dt};
+            let y=direct+(0..n).map(|j|c[j]*x[j]).sum::<f64>();
+            let w=(0..n).map(|j|c[j]*impulse[j]).sum::<f64>();
+            if !y.is_finite()||!w.is_finite(){return Err("Переполнение при расчёте отклика".into());}
+            steps.push([t,y]);impulses.push([t,w]);
+        }
     }
     let final_value=if stable{Some(b[b.len()-1]/a[n])}else{None};
     let direction=final_value.map_or(1.0,|y|if y<direct{-1.0}else{1.0});
@@ -78,14 +102,14 @@ pub fn simulate(tf:&Transfer)->Result<TimeResponse,String>{
             let sign=delta.signum();
             let max=steps.iter().map(|p|(p[1]-y)*sign).fold(0.0,f64::max);
             // Проверяем последний участок, но конечная сетка не доказывает условие для всех t.
-            let tail=(count/10).max(1);
-            if steps[count-tail..].iter().all(|p|(p[1]-y).abs()<=tol*0.1){
+            let tail=steps.partition_point(|p|p[0]<0.9*horizon).min(count.saturating_sub(1));
+            if steps[tail..].iter().all(|p|(p[1]-y).abs()<=tol*0.1){
                 overshoot=Some(100.0*max/delta.abs());
                 settling=match steps.iter().rposition(|p|(p[1]-y).abs()>tol){
                     None=>Some(0.0),Some(i) if i<count=>{
                         let left=(steps[i][1]-y).abs();let right=(steps[i+1][1]-y).abs();
                         let fraction=((left-tol)/(left-right)).clamp(0.0,1.0);
-                        Some(steps[i][0]+dt*fraction)
+                        Some(steps[i][0]+(steps[i+1][0]-steps[i][0])*fraction)
                     },_=>None
                 };
             }
@@ -140,5 +164,24 @@ mod quality_tests{
     #[test] fn constant_step(){
         let r=simulate(&Transfer{b:vec![1.0,1.0],a:vec![1.0,1.0]}).unwrap();
         assert!(r.settling.is_none() && r.overshoot.is_none());
+    }
+}
+
+#[cfg(test)]
+mod multiscale_tests{
+    use super::*;
+    #[test] fn widely_separated_poles(){
+        // W(s)=100/((s+1000)(s+0.1)), h(infinity)=1.
+        let r=simulate(&Transfer{b:vec![100.0],a:vec![1.0,1000.1,100.0]}).unwrap();
+        assert!(r.step.len()<=200001);
+        assert!(r.step.windows(2).all(|p|p[0][0]<p[1][0]));
+        assert!((r.step[1][0])<0.0001);
+        let expected=20.0_f64.ln()/0.1;
+        assert!((r.settling.unwrap()-expected).abs()<0.01);
+        assert!(r.overshoot.unwrap()<1e-6);
+        for p in r.step.iter().step_by(100){
+            let exact=1.0-(1000.0*(-0.1*p[0]).exp()-0.1*(-1000.0*p[0]).exp())/999.9;
+            assert!((p[1]-exact).abs()<1e-6);
+        }
     }
 }
