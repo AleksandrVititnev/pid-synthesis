@@ -86,3 +86,5 @@ mod tests {
     #[test] fn poles() { let mut p:Vec<_>=roots(&[1.0,3.0,2.0]).iter().map(|z|z.re).collect(); p.sort_by(f64::total_cmp); assert!((p[0]+2.0).abs()<1e-8 && (p[1]+1.0).abs()<1e-8); }
     #[test] fn parsing() { assert_eq!(parse("1; 2,5").unwrap(),vec![1.0,2.5]); assert!(parse("0; 1").is_err()); }
 }
+
+pub mod frequency;
