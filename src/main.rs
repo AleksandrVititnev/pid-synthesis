@@ -20,6 +20,7 @@ struct App {
     optimized: Vec<(String,Transfer,TimeResponse)>, time_errors: Vec<String>,
     stability: Vec<(String,Result<Hurwitz,String>,Option<Result<Margins,String>>)>,
     memory_before: Option<Memory>, memory_after: Option<Memory>,
+    export_path:String, export_status:String,
     error: String, elapsed: f64, tab: Tab, revision: u64,
     calculated: Option<(String,String,Settings)>, log_time: bool,
 }
@@ -27,7 +28,7 @@ impl Default for App {
     fn default() -> Self {
         Self { b:"1".into(), a:"1; 3; 2".into(),
             s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
-            samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,error:String::new(),elapsed:0.0,
+            samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,export_path:"synthesis.csv".into(),export_status:String::new(),error:String::new(),elapsed:0.0,
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
 }
@@ -36,7 +37,7 @@ impl App {
         self.memory_before=memory();
         let t=Instant::now();
         self.stability.clear();
-        self.samples.clear(); self.result.clear(); self.frequency.clear(); self.error.clear();
+        self.export_status.clear();self.samples.clear(); self.result.clear(); self.frequency.clear(); self.error.clear();
         self.original=None; self.optimized.clear(); self.time_errors.clear();
         self.calculated=None; self.revision=self.revision.wrapping_add(1);
         let input=parse(&self.b).and_then(|b|parse(&self.a).map(|a|(b,a)));
@@ -74,6 +75,23 @@ impl App {
         }
         self.elapsed=t.elapsed().as_secs_f64();
         self.memory_after=memory();
+    }
+    fn export_csv(&self,path:&str)->Result<(),String>{
+        use std::io::Write;
+        if self.samples.is_empty(){return Err("Сначала выполните расчёт синтеза".into());}
+        let file=std::fs::File::create(path).map_err(|e|e.to_string())?;
+        let mut out=std::io::BufWriter::new(file);
+        writeln!(out,"omega;kp;ki;kd;status;t_min;t_max;overshoot").map_err(|e|e.to_string())?;
+        let mut accepted=self.result.iter();
+        for p in &self.samples{
+            let (kp,ki,kd)=p.pid.map_or((String::new(),String::new(),String::new()),|v|(v.kp.to_string(),v.ki.to_string(),v.kd.to_string()));
+            let (lo,hi,os)=if p.status=="accepted"{
+                let v=accepted.next().ok_or("Несогласованность результатов")?;
+                (v.lower.to_string(),v.upper.to_string(),v.overshoot.to_string())
+            }else{(String::new(),String::new(),String::new())};
+            writeln!(out,"{};{};{};{};{};{};{};{}",p.omega,kp,ki,kd,p.status,lo,hi,os).map_err(|e|e.to_string())?;
+        }
+        out.flush().map_err(|e|e.to_string())
     }
     fn best(&self) -> (Option<&Candidate>,Option<&Candidate>) {
         (self.result.iter().min_by(|a,b|a.upper.total_cmp(&b.upper)),
@@ -421,6 +439,17 @@ impl eframe::App for App {
                     }
                 }else if self.calculated.is_some(){ui.small("Данные о памяти недоступны.");}
                 self.results(ui);
+                ui.separator();
+                ui.label("Экспорт частотного перебора (CSV)");
+                ui.text_edit_singleline(&mut self.export_path);
+                if ui.add_enabled(!self.samples.is_empty(),egui::Button::new("Сохранить CSV")).clicked(){
+                    self.export_status=match self.export_csv(&self.export_path){
+                        Ok(())=>format!("Сохранено: {}",self.export_path),
+                        Err(e)=>format!("Ошибка: {e}"),
+                    };
+                }
+                ui.small("Путь относительно рабочей папки или абсолютный. Существующий файл будет перезаписан.");
+                ui.label(&self.export_status);
             });
         });
         egui::CentralPanel::default().show(ctx,|ui|{
