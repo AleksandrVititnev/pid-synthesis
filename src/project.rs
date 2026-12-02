@@ -54,3 +54,13 @@ mod tests{
         assert!(spectrum(&[C::new(0.0,1.0)]).is_none());
     }
 }
+
+/** Обычная десятичная запись; сохраняет малые ненулевые значения. */
+pub fn decimal(v:f64)->String{
+    if !v.is_finite(){return "не определено".into();}
+    if v==0.0{return "0".into();}
+    let digits=if v.abs()<1e-5{(5.0-v.abs().log10().floor()) as usize}else{6};
+    let s=format!("{v:.digits$}");
+    let s=s.trim_end_matches('0').trim_end_matches('.');
+    if s=="-0"{"0".into()}else{s.to_owned()}
+}
