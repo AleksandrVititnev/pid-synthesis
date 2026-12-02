@@ -116,3 +116,5 @@ pub mod stability;
 pub mod resources;
 
 pub mod experiments;
+
+pub mod project;
