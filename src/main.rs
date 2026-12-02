@@ -87,7 +87,7 @@ impl App {
                 ("Kи",t.pid.ki,o.pid.ki),("Kд",t.pid.kd,o.pid.kd),
                 ("t min, с",t.lower,o.lower),("t max, с",t.upper,o.upper),
                 ("σ оц, %",t.overshoot,o.overshoot)] {
-                ui.label(label);ui.monospace(format!("{x:.5}"));ui.monospace(format!("{y:.5}"));ui.end_row();
+                ui.label(label);ui.monospace(decimal(x));ui.monospace(decimal(y));ui.end_row();
             }
         });
     }
@@ -114,14 +114,14 @@ impl App {
                             egui::Grid::new((label,"poles_table")).striped(true).show(ui,|ui|{
                                 ui.strong("№");ui.strong("Re(s)");ui.strong("Im(s)");ui.end_row();
                                 for (i,z) in h.poles.iter().enumerate(){
-                                    ui.label((i+1).to_string());ui.monospace(format!("{:.6}",z.re));ui.monospace(format!("{:.6}",z.im));ui.end_row();
+                                    ui.label((i+1).to_string());ui.monospace(decimal(z.re));ui.monospace(decimal(z.im));ui.end_row();
                                 }
                             });
                             ui.label("Матрица Гурвица");
                             egui::ScrollArea::horizontal().id_salt((label,"matrix_scroll")).show(ui,|ui|{
                                 egui::Grid::new((label,"matrix_table")).striped(true).show(ui,|ui|{
                                     for i in 0..h.matrix.nrows(){
-                                        for j in 0..h.matrix.ncols(){ui.monospace(format!("{:.5}",h.matrix[(i,j)]));}
+                                        for j in 0..h.matrix.ncols(){ui.monospace(decimal(h.matrix[(i,j)]));}
                                         ui.end_row();
                                     }
                                 });
@@ -129,7 +129,7 @@ impl App {
                             egui::Grid::new((label,"minors")).striped(true).show(ui,|ui|{
                                 ui.strong("Минор");ui.strong("Определитель");ui.end_row();
                                 for (i,d) in h.minors.iter().enumerate(){
-                                    ui.label(format!("Δ{}",i+1));ui.monospace(format!("{d:.6e}"));ui.end_row();
+                                    ui.label(format!("Δ{}",i+1));ui.monospace(decimal(*d));ui.end_row();
                                 }
                             });
                         });
@@ -146,10 +146,10 @@ impl App {
                             egui::Grid::new((label,"margins")).striped(true).show(ui,|ui|{
                                 ui.strong("Запас");ui.strong("ω, рад/с");ui.strong("Значение");ui.end_row();
                                 for c in &m.gain{
-                                    ui.label("Амплитудный");ui.monospace(format!("{:.6}",c.omega));ui.monospace(format!("{:.6} ({:.3} дБ)",c.margin,20.0*c.margin.log10()));ui.end_row();
+                                    ui.label("Амплитудный");ui.monospace(decimal(c.omega));ui.monospace(format!("{} ({} дБ)",decimal(c.margin),decimal(20.0*c.margin.log10())));ui.end_row();
                                 }
                                 for c in &m.phase{
-                                    ui.label("Фазовый");ui.monospace(format!("{:.6}",c.omega));ui.monospace(format!("{:.6}°",c.margin));ui.end_row();
+                                    ui.label("Фазовый");ui.monospace(format!("{:.6}",c.omega));ui.monospace(format!("{}°",decimal(c.margin)));ui.end_row();
                                 }
                             });
                             if m.gain.is_empty(){ui.label("Амплитудный запас: пересечение не найдено в диапазоне.");}
@@ -278,7 +278,30 @@ impl App {
 fn transfer_label(ui:&mut egui::Ui,name:&str,tf:&Transfer){
     ui.label(format!("{name} = ({}) / ({})",polynomial(&tf.b),polynomial(&tf.a)));
 }
-fn optional(x:Option<f64>)->String{x.map_or("не определено".into(),|v|format!("{v:.5}"))}
+/// Обычная десятичная запись без экспоненты и лишних нулей.
+fn decimal(v:f64)->String{
+    if !v.is_finite(){return "не определено".into();}
+    if v==0.0{return "0".into();}
+    // Для малых ненулевых чисел сохраняем значащие цифры вместо округления до нуля.
+    let digits=if v.abs()<1e-6{(5.0-v.abs().log10().floor()) as usize}else{6};
+    let s=format!("{v:.digits$}");
+    let s=s.trim_end_matches('0').trim_end_matches('.');
+    if s=="-0"{"0".into()}else{s.to_owned()}
+}
+fn optional(x:Option<f64>)->String{x.map_or("не определено".into(),decimal)}
+
+#[cfg(test)]
+mod display_tests{
+    use super::decimal;
+    #[test]
+    fn decimal_notation(){
+        assert_eq!(decimal(360.0),"360");
+        assert_eq!(decimal(0.00000012),"0.00000012");
+        assert_eq!(decimal(-0.0),"0");
+        assert_eq!(decimal(1.25),"1.25");
+        assert_eq!(decimal(1e12),"1000000000000");
+    }
+}
 fn metrics(ui:&mut egui::Ui,r:&TimeResponse){
     ui.label(if r.stable{"Устойчивая система"}else{"Нет асимптотической устойчивости"});
     ui.label(format!("h(∞): {}; tу, с: {}; σ, %: {}",optional(r.final_value),optional(r.settling),optional(r.overshoot)));
