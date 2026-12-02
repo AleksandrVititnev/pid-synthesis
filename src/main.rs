@@ -1,16 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
-use egui_plot::{Line, Plot, PlotPoints, VLine};
+use egui_plot::{Line, Plot, PlotPoints, VLine, HLine, Legend};
 use pid_synthesis::{parse, sweep, Candidate, Settings};
 use pid_synthesis::frequency::{response, FrequencyPoint};
 use std::time::Instant;
+use pid_synthesis::time_response::{simulate, closed_loop, polynomial, Transfer, TimeResponse};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
-enum Tab { Frequency, Synthesis }
+enum Tab { Frequency, Synthesis, Time, Comparison }
 
 struct App {
     b: String, a: String, s: Settings,
     result: Vec<Candidate>, frequency: Vec<Option<FrequencyPoint>>,
+    original: Option<(Transfer,TimeResponse)>,
+    optimized: Vec<(String,Transfer,TimeResponse)>, time_errors: Vec<String>,
     error: String, elapsed: f64, tab: Tab, revision: u64,
     calculated: Option<(String,String,Settings)>, log_time: bool,
 }
@@ -18,7 +21,7 @@ impl Default for App {
     fn default() -> Self {
         Self { b:"1".into(), a:"1; 3; 2".into(),
             s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
-            result:vec![],frequency:vec![],error:String::new(),elapsed:0.0,
+            result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],error:String::new(),elapsed:0.0,
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
 }
@@ -26,6 +29,7 @@ impl App {
     fn calculate(&mut self) {
         let t=Instant::now();
         self.result.clear(); self.frequency.clear(); self.error.clear();
+        self.original=None; self.optimized.clear(); self.time_errors.clear();
         self.calculated=None; self.revision=self.revision.wrapping_add(1);
         let input=parse(&self.b).and_then(|b|parse(&self.a).map(|a|(b,a)));
         match input {
@@ -38,6 +42,22 @@ impl App {
                 match sweep(&b,&a,self.s) {
                     Ok(v)=>{self.result=v;if self.result.is_empty(){self.error="Допустимые устойчивые решения не найдены".into();}},
                     Err(e)=>self.error=e,
+                }
+                let tf=Transfer{b:b.clone(),a:a.clone()};
+                match simulate(&tf){
+                    Ok(r)=>self.original=Some((tf,r)),
+                    Err(e)=>self.time_errors.push(format!("Исходный объект: {e}")),
+                }
+                let (t,o)=self.best();
+                let selected=[("min t",t.map(|c|c.pid)),("min σ",o.map(|c|c.pid))];
+                for (label,pid) in selected{
+                    if let Some(pid)=pid{
+                        let tf=closed_loop(&b,&a,pid);
+                        match simulate(&tf){
+                            Ok(r)=>self.optimized.push((label.into(),tf,r)),
+                            Err(e)=>self.time_errors.push(format!("{label}: {e}")),
+                        }
+                    }
                 }
             }
             Err(e)=>self.error=e,
@@ -61,6 +81,52 @@ impl App {
                 ui.label(label);ui.monospace(format!("{x:.5}"));ui.monospace(format!("{y:.5}"));ui.end_row();
             }
         });
+    }
+    fn time_grid(&self,ui:&mut egui::Ui){
+        for e in &self.time_errors {ui.colored_label(egui::Color32::LIGHT_RED,e);}
+        if let Some((tf,r))=&self.original {
+            transfer_label(ui,"W(s)",tf);
+            metrics(ui,r);
+            if ui.available_width()>=600.0{
+                ui.columns(2,|cols|{
+                    time_plot(&mut cols[0],("step",self.revision),"Переходная характеристика",r,false);
+                    time_plot(&mut cols[1],("impulse",self.revision),"Импульсная характеристика",r,true);
+                });
+            }else{
+                time_plot(ui,("step",self.revision),"Переходная характеристика",r,false);
+                time_plot(ui,("impulse",self.revision),"Импульсная характеристика",r,true);
+            }
+        }else{ui.label("Нет данных временного расчёта.");}
+    }
+    fn comparison(&self,ui:&mut egui::Ui){
+        for e in &self.time_errors {ui.colored_label(egui::Color32::LIGHT_RED,e);}
+        if self.optimized.is_empty(){ui.label("Нет рассчитанных замкнутых систем.");return;}
+        let (t,o)=self.best();
+        for (label,tf,r) in &self.optimized{
+            ui.group(|ui|{
+                ui.heading(label);
+                let candidate=if label=="min t"{t}else{o};
+                if let Some(c)=candidate{
+                    transfer_label(ui,"R(s)",&Transfer{b:vec![c.pid.kd,c.pid.kp,c.pid.ki],a:vec![1.0,0.0]});
+                    ui.label(format!("Спектральные оценки: {:.5} ≤ t ≤ {:.5} с; σ ≈ {:.5}%",c.lower,c.upper,c.overshoot));
+                }
+                transfer_label(ui,"Wз(s)",tf);
+                metrics(ui,r);
+                time_plot(ui,("closed",label,self.revision),"Переходная характеристика",r,false);
+            });
+        }
+        ui.heading("Сравнение переходных характеристик");
+        Plot::new(("comparison",self.revision)).height(300.0).x_axis_label("t, с").legend(Legend::default()).show(ui,|p|{
+            if let Some((_,r))=&self.original{
+                if r.stable {p.line(Line::new(PlotPoints::from(r.step.clone())).name("Исходный объект"));}
+            }
+            for (label,_,r) in &self.optimized{
+                p.line(Line::new(PlotPoints::from(r.step.clone())).name(label.as_str()));
+            }
+        });
+        if self.original.as_ref().is_some_and(|(_,r)|!r.stable){
+            ui.small("Неустойчивый исходный объект показан отдельно на вкладке временных характеристик, чтобы не скрывать масштаб устойчивых откликов.");
+        }
     }
     fn frequency_grid(&self,ui:&mut egui::Ui) {
         let charts:[(&str,&str,fn(&FrequencyPoint)->f64,bool);6]=[
@@ -127,6 +193,34 @@ impl App {
     }
 }
 
+fn transfer_label(ui:&mut egui::Ui,name:&str,tf:&Transfer){
+    ui.label(format!("{name} = ({}) / ({})",polynomial(&tf.b),polynomial(&tf.a)));
+}
+fn optional(x:Option<f64>)->String{x.map_or("не определено".into(),|v|format!("{v:.5}"))}
+fn metrics(ui:&mut egui::Ui,r:&TimeResponse){
+    ui.label(if r.stable{"Устойчивая система"}else{"Нет асимптотической устойчивости"});
+    ui.label(format!("h(∞): {}; tу, с: {}; σ, %: {}",optional(r.final_value),optional(r.settling),optional(r.overshoot)));
+    ui.small(format!("Численная оценка по сетке: Δt = {:.6} с; горизонт {:.3} с",r.step[1][0],r.horizon));
+    if r.stable && r.settling.is_none(){ui.small("Время установления не подтверждено на расчётном интервале или нулевой диапазон изменения.");}
+}
+fn time_plot(ui:&mut egui::Ui,id:impl std::hash::Hash,label:&str,r:&TimeResponse,impulse:bool){
+    ui.group(|ui|{
+        ui.strong(label);
+        if impulse && r.direct!=0.0{ui.small(format!("Дополнительно присутствует δ(t) с коэффициентом {:.5}",r.direct));}
+        let points=if impulse{&r.impulse}else{&r.step};
+        Plot::new(id).height(240.0).width(ui.available_width()).x_axis_label("t, с").show(ui,|p|{
+            p.line(Line::new(PlotPoints::from(points.clone())));
+            if !impulse{
+                if let (Some(y),Some(d))=(r.final_value,r.band){
+                    p.hline(HLine::new(y+d).color(egui::Color32::GRAY));
+                    p.hline(HLine::new(y-d).color(egui::Color32::GRAY));
+                }
+                if let Some(t)=r.settling{p.vline(VLine::new(t).color(egui::Color32::LIGHT_GREEN).name("tу"));}
+                if r.stable {p.points(egui_plot::Points::new(vec![r.peak]).radius(4.0).color(egui::Color32::LIGHT_RED).name("Максимум"));}
+            }
+        });
+    });
+}
 /// Графики автоматически масштабируются по данным, без принудительного включения нуля.
 fn chart(ui:&mut egui::Ui,id:impl std::hash::Hash,label:&str,x:&str,
          segments:Vec<Vec<[f64;2]>>,opt:Option<(f64,f64)>) {
@@ -149,7 +243,7 @@ impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.heading("Частотно-аналитический синтез ПИД-регулятора");
-            ui.label("Версия 0.2 — частотные характеристики и синтез");
+            ui.label("Версия 0.3 — частотные и временные характеристики");
         });
         egui::SidePanel::left("parameters").resizable(true).default_width(330.0).min_width(290.0).show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
@@ -179,6 +273,8 @@ impl eframe::App for App {
             ui.horizontal(|ui|{
                 ui.selectable_value(&mut self.tab,Tab::Frequency,"Частотные характеристики");
                 ui.selectable_value(&mut self.tab,Tab::Synthesis,"Синтез");
+                ui.selectable_value(&mut self.tab,Tab::Time,"Временные");
+                ui.selectable_value(&mut self.tab,Tab::Comparison,"Сравнение систем");
             });
             ui.separator();
             if self.tab==Tab::Synthesis {
@@ -192,6 +288,8 @@ impl eframe::App for App {
                 match self.tab {
                     Tab::Frequency if !self.frequency.is_empty()=>self.frequency_grid(ui),
                     Tab::Synthesis if !self.result.is_empty()=>self.synthesis_grid(ui),
+                    Tab::Time=>self.time_grid(ui),
+                    Tab::Comparison=>self.comparison(ui),
                     _=>{ui.label("Нет данных для построения графиков. Выполните расчёт.");}
                 }
             });
