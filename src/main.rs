@@ -1,41 +1,204 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
-use egui_plot::{Plot, Line, PlotPoints};
-use pid_synthesis::{parse, sweep, Settings, Candidate};
+use egui_plot::{Line, Plot, PlotPoints, VLine};
+use pid_synthesis::{parse, sweep, Candidate, Settings};
+use pid_synthesis::frequency::{response, FrequencyPoint};
 use std::time::Instant;
 
-struct App { b:String,a:String,s:Settings, result:Vec<Candidate>, error:String, elapsed:f64 }
-impl Default for App { fn default()->Self { Self{b:"1".into(),a:"1; 3; 2".into(),s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},result:vec![],error:String::new(),elapsed:0.0} } }
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Tab { Frequency, Synthesis }
+
+struct App {
+    b: String, a: String, s: Settings,
+    result: Vec<Candidate>, frequency: Vec<Option<FrequencyPoint>>,
+    error: String, elapsed: f64, tab: Tab, revision: u64,
+    calculated: Option<(String,String,Settings)>, log_time: bool,
+}
+impl Default for App {
+    fn default() -> Self {
+        Self { b:"1".into(), a:"1; 3; 2".into(),
+            s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
+            result:vec![],frequency:vec![],error:String::new(),elapsed:0.0,
+            tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
+    }
+}
+impl App {
+    fn calculate(&mut self) {
+        let t=Instant::now();
+        self.result.clear(); self.frequency.clear(); self.error.clear();
+        self.calculated=None; self.revision=self.revision.wrapping_add(1);
+        let input=parse(&self.b).and_then(|b|parse(&self.a).map(|a|(b,a)));
+        match input {
+            Ok((b,a)) => {
+                self.calculated=Some((self.b.clone(),self.a.clone(),self.s));
+                match response(&b,&a,self.s.start,self.s.end,1000) {
+                    Ok(v)=>self.frequency=v,
+                    Err(e)=>self.error=e,
+                }
+                match sweep(&b,&a,self.s) {
+                    Ok(v)=>{self.result=v;if self.result.is_empty(){self.error="Допустимые устойчивые решения не найдены".into();}},
+                    Err(e)=>self.error=e,
+                }
+            }
+            Err(e)=>self.error=e,
+        }
+        self.elapsed=t.elapsed().as_secs_f64();
+    }
+    fn best(&self) -> (Option<&Candidate>,Option<&Candidate>) {
+        (self.result.iter().min_by(|a,b|a.upper.total_cmp(&b.upper)),
+         self.result.iter().min_by(|a,b|a.overshoot.total_cmp(&b.overshoot)))
+    }
+    fn results(&self,ui:&mut egui::Ui) {
+        let (Some(t),Some(o))=self.best() else {return;};
+        ui.heading("Результаты оптимизации");
+        egui::Grid::new("results_table").striped(true).num_columns(3).spacing([8.0,6.0]).show(ui,|ui|{
+            ui.strong("Показатель");ui.strong("min t");ui.strong("min σ");ui.end_row();
+            for (label,x,y) in [
+                ("ω, рад/с",t.omega,o.omega),("Kп",t.pid.kp,o.pid.kp),
+                ("Kи",t.pid.ki,o.pid.ki),("Kд",t.pid.kd,o.pid.kd),
+                ("t min, с",t.lower,o.lower),("t max, с",t.upper,o.upper),
+                ("σ оц, %",t.overshoot,o.overshoot)] {
+                ui.label(label);ui.monospace(format!("{x:.5}"));ui.monospace(format!("{y:.5}"));ui.end_row();
+            }
+        });
+    }
+    fn frequency_grid(&self,ui:&mut egui::Ui) {
+        let charts:[(&str,&str,fn(&FrequencyPoint)->f64,bool);6]=[
+            ("real","ВЧХ | P(ω)",|p|p.real,false),
+            ("imag","МЧХ | Q(ω)",|p|p.imag,false),
+            ("amplitude","АЧХ | A(ω)",|p|p.amplitude,false),
+            ("phase","ФЧХ | φ, °",|p|p.phase_deg,false),
+            ("db","ЛАЧХ | L, дБ",|p|p.db,true),
+            ("logphase","ЛФЧХ | φ, °",|p|p.phase_deg,true),
+        ];
+        let cols=if ui.available_width()>=600.0 {2} else {1};
+        for chunk in charts.chunks(cols) {
+            ui.columns(chunk.len(),|columns| {
+                for (cell,(id,label,f,log)) in columns.iter_mut().zip(chunk.iter().copied()) {
+                    let mut segments=Vec::new(); let mut current=Vec::new();
+                    for point in &self.frequency {
+                        if let Some(p)=point {
+                            let y=f(p);
+                            if y.is_finite() {
+                                current.push([if log {p.omega.log10()}else{p.omega},y]);
+                                continue;
+                            }
+                        }
+                        if !current.is_empty(){segments.push(std::mem::take(&mut current));}
+                    }
+                    if !current.is_empty(){segments.push(current);}
+                    chart(cell,(id,self.revision),label,if log {"lg(ω / рад/с)"} else {"ω, рад/с"},segments,None);
+                }
+            });
+            ui.add_space(8.0);
+        }
+    }
+    fn synthesis_grid(&self,ui:&mut egui::Ui) {
+        let charts:[(&str,&str,fn(&Candidate)->f64,bool);5]=[
+            ("kp","Kп",|c|c.pid.kp,false),("kd","Kд",|c|c.pid.kd,false),
+            ("lower","Нижняя оценка времени, с",|c|c.lower,true),
+            ("upper","Верхняя оценка времени, с",|c|c.upper,true),
+            ("overshoot","Оценка перерегулирования, %",|c|c.overshoot,false),
+        ];
+        let (t,o)=self.best();
+        let opt=t.zip(o).map(|(t,o)|(t.omega,o.omega));
+        let step=self.calculated.as_ref().map_or(self.s.step,|(_,_,s)|s.step);
+        let cols=if ui.available_width()>=600.0 {2} else {1};
+        for chunk in charts.chunks(cols) {
+            ui.columns(chunk.len(),|columns|{
+                for (cell,(id,label,f,is_time)) in columns.iter_mut().zip(chunk.iter().copied()) {
+                    let log=self.log_time && is_time;
+                    let mut segments=Vec::new();let mut current:Vec<[f64;2]>=Vec::new();
+                    for c in &self.result {
+                        if current.last().is_some_and(|p|c.omega-p[0]>step*1.5) {
+                            segments.push(std::mem::take(&mut current));
+                        }
+                        let y=f(c);let y=if log {y.log10()}else{y};
+                        if y.is_finite(){current.push([c.omega,y]);}
+                        else if !current.is_empty(){segments.push(std::mem::take(&mut current));}
+                    }
+                    if !current.is_empty(){segments.push(current);}
+                    let label=if log {format!("{label} (lg)")}else{label.to_owned()};
+                    chart(cell,(id,self.revision,log),&label,"ω, рад/с",segments,opt);
+                }
+            });
+            ui.add_space(8.0);
+        }
+    }
+}
+
+/// Графики автоматически масштабируются по данным, без принудительного включения нуля.
+fn chart(ui:&mut egui::Ui,id:impl std::hash::Hash,label:&str,x:&str,
+         segments:Vec<Vec<[f64;2]>>,opt:Option<(f64,f64)>) {
+    ui.group(|ui|{
+        ui.strong(label);
+        Plot::new(id).height(210.0).width(ui.available_width())
+            .x_axis_label(x).show(ui,|p|{
+                for segment in segments {
+                    let points:PlotPoints=segment.into();
+                    p.line(Line::new(points).color(egui::Color32::from_rgb(90,170,240)));
+                }
+                if let Some((t,o))=opt {
+                    p.vline(VLine::new(t).color(egui::Color32::from_rgb(90,200,120)).name("min t"));
+                    p.vline(VLine::new(o).color(egui::Color32::from_rgb(245,170,80)).name("min σ"));
+                }
+            });
+    });
+}
 impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx,|ui| {
-            egui::ScrollArea::vertical().show(ui,|ui| {
-                ui.heading("Частотно-аналитический синтез ПИД-регулятора");
-                ui.label("Прототип 0.1 — спектральный расчёт");
-                ui.label("B(s), коэффициенты от старшей степени"); ui.text_edit_singleline(&mut self.b);
-                ui.label("A(s), коэффициенты от старшей степени"); ui.text_edit_singleline(&mut self.a);
-                for (name,value) in [("Запас по амплитуде",&mut self.s.gain),("Запас по фазе, °",&mut self.s.phase_deg),("c₁",&mut self.s.c1),("Начальная частота",&mut self.s.start),("Конечная частота",&mut self.s.end),("Шаг",&mut self.s.step)] {
-                    ui.horizontal(|ui| {ui.label(name);ui.add(egui::DragValue::new(value).speed(0.01));});
-                }
-                if ui.button("Выполнить расчёт").clicked() {
-                    let t=Instant::now(); self.result.clear(); self.error.clear();
-                    match parse(&self.b).and_then(|b|parse(&self.a).and_then(|a|sweep(&b,&a,self.s))) {
-                        Ok(v)=>{self.result=v;if self.result.is_empty(){self.error="Допустимые устойчивые решения не найдены".into();}}, Err(e)=>self.error=e
+        egui::TopBottomPanel::top("header").show(ctx,|ui|{
+            ui.heading("Частотно-аналитический синтез ПИД-регулятора");
+            ui.label("Версия 0.2 — частотные характеристики и синтез");
+        });
+        egui::SidePanel::left("parameters").resizable(true).default_width(330.0).min_width(290.0).show(ctx,|ui|{
+            egui::ScrollArea::vertical().show(ui,|ui|{
+                ui.heading("Исходные данные");
+                egui::Grid::new("input_grid").num_columns(2).spacing([8.0,8.0]).show(ui,|ui|{
+                    ui.label("B(s)");ui.add(egui::TextEdit::singleline(&mut self.b).desired_width(140.0));ui.end_row();
+                    ui.label("A(s)");ui.add(egui::TextEdit::singleline(&mut self.a).desired_width(140.0));ui.end_row();
+                    for (name,value) in [("Запас по амплитуде",&mut self.s.gain),("Запас по фазе, °",&mut self.s.phase_deg),("c₁",&mut self.s.c1),("Начальная ω, рад/с",&mut self.s.start),("Конечная ω, рад/с",&mut self.s.end),("Шаг, рад/с",&mut self.s.step)] {
+                        ui.label(name);ui.add(egui::DragValue::new(value).speed(0.01));ui.end_row();
                     }
-                    self.elapsed=t.elapsed().as_secs_f64();
-                }
-                ui.label(&self.error); ui.label(format!("Время расчёта: {:.4} с; решений: {}",self.elapsed,self.result.len()));
-                for (label,best) in [("Минимум верхней оценки времени",self.result.iter().min_by(|a,b|a.upper.total_cmp(&b.upper))),("Минимум оценки перерегулирования",self.result.iter().min_by(|a,b|a.overshoot.total_cmp(&b.overshoot)))] {
-                    if let Some(c)=best {ui.separator();ui.heading(label);ui.label(format!("ω = {:.5}; Kп = {:.5}; Kи = {:.5}; Kд = {:.5}\nt min = {:.5}; t max = {:.5}; σ оц = {:.5}%",c.omega,c.pid.kp,c.pid.ki,c.pid.kd,c.lower,c.upper,c.overshoot));}
-                }
-                if !self.result.is_empty() {
-                    for (id,label,f) in [("upper","Верхняя оценка времени", (|c:&Candidate|c.upper) as fn(&Candidate)->f64),("lower","Нижняя оценка времени",(|c:&Candidate|c.lower)),("overshoot","Оценка перерегулирования",(|c:&Candidate|c.overshoot)),("kp","Kп",(|c:&Candidate|c.pid.kp)),("kd","Kд",(|c:&Candidate|c.pid.kd))] {
-                        ui.label(label); let points:PlotPoints=self.result.iter().map(|c|[c.omega,f(c)]).collect();
-                        Plot::new(id).height(180.0).show(ui,|p|{p.line(Line::new(points));});
+                });
+                ui.small("Коэффициенты — от старшей степени, через ; или пробел.");
+                if ui.button("Выполнить расчёт").clicked(){self.calculate();}
+                if !self.error.is_empty(){ui.colored_label(egui::Color32::LIGHT_RED,&self.error);}
+                if let Some((b,a,s))=&self.calculated {
+                    if b!=&self.b || a!=&self.a || [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step]!=[self.s.gain,self.s.phase_deg,self.s.c1,self.s.start,self.s.end,self.s.step] {
+                        ui.label("Параметры изменены. Выполните расчёт повторно.");
                     }
+                }
+                ui.separator();
+                ui.label(format!("Время: {:.4} с",self.elapsed));
+                ui.label(format!("Допустимых решений: {}",self.result.len()));
+                self.results(ui);
+            });
+        });
+        egui::CentralPanel::default().show(ctx,|ui|{
+            ui.horizontal(|ui|{
+                ui.selectable_value(&mut self.tab,Tab::Frequency,"Частотные характеристики");
+                ui.selectable_value(&mut self.tab,Tab::Synthesis,"Синтез");
+            });
+            ui.separator();
+            if self.tab==Tab::Synthesis {
+                ui.horizontal(|ui|{
+                    ui.checkbox(&mut self.log_time,"Логарифм времени");
+                    ui.colored_label(egui::Color32::from_rgb(90,200,120),"min t");
+                    ui.colored_label(egui::Color32::from_rgb(245,170,80),"min σ");
+                });
+            }
+            egui::ScrollArea::vertical().id_salt("charts_scroll").show(ui,|ui|{
+                match self.tab {
+                    Tab::Frequency if !self.frequency.is_empty()=>self.frequency_grid(ui),
+                    Tab::Synthesis if !self.result.is_empty()=>self.synthesis_grid(ui),
+                    _=>{ui.label("Нет данных для построения графиков. Выполните расчёт.");}
                 }
             });
         });
     }
 }
-fn main()->eframe::Result { eframe::run_native("PID synthesis",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default())))) }
+fn main()->eframe::Result {
+    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1280.0,800.0]),..Default::default()};
+    eframe::run_native("PID synthesis",options,Box::new(|_|Ok(Box::new(App::default()))))
+}
