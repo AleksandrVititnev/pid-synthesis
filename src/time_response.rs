@@ -25,7 +25,7 @@ pub fn polynomial(p:&[f64])->String {
         let power=p.len()-1-i;
         if out.is_empty(){if v<0.0{out.push('-');}}
         else {out.push_str(if v<0.0{" - "}else{" + "});}
-        if power==0 || v.abs()!=1.0 {out.push_str(&format!("{:.6}",v.abs()));}
+        if power==0 || v.abs()!=1.0 {out.push_str(&crate::project::decimal(v.abs()));}
         if power>0 {out.push('s');if power>1{out.push_str(&format!("^{power}"));}}
     }
     if out.is_empty(){"0".into()}else{out}
@@ -68,7 +68,8 @@ pub fn simulate(tf:&Transfer)->Result<TimeResponse,String>{
         if i<count{x=&e*x;impulse=&e*impulse;}
     }
     let final_value=if stable{Some(b[b.len()-1]/a[n])}else{None};
-    let peak=*steps.iter().max_by(|a,b|a[1].total_cmp(&b[1])).unwrap();
+    let direction=final_value.map_or(1.0,|y|if y<direct{-1.0}else{1.0});
+    let peak=*steps.iter().max_by(|a,b|(direction*a[1]).total_cmp(&(direction*b[1]))).unwrap();
     let mut band=None;let mut settling=None;let mut overshoot=None;
     if let Some(y)=final_value{
         let delta=y-direct;
@@ -81,7 +82,11 @@ pub fn simulate(tf:&Transfer)->Result<TimeResponse,String>{
             if steps[count-tail..].iter().all(|p|(p[1]-y).abs()<=tol*0.1){
                 overshoot=Some(100.0*max/delta.abs());
                 settling=match steps.iter().rposition(|p|(p[1]-y).abs()>tol){
-                    None=>Some(0.0),Some(i) if i<count=>Some(steps[i+1][0]),_=>None
+                    None=>Some(0.0),Some(i) if i<count=>{
+                        let left=(steps[i][1]-y).abs();let right=(steps[i+1][1]-y).abs();
+                        let fraction=((left-tol)/(left-right)).clamp(0.0,1.0);
+                        Some(steps[i][0]+dt*fraction)
+                    },_=>None
                 };
             }
         }
@@ -115,5 +120,25 @@ mod tests{
         let r=simulate(&Transfer{b:vec![1.0,2.0],a:vec![1.0,1.0]}).unwrap();
         assert_eq!(r.direct,1.0);assert_eq!(r.step[0][1],1.0);
         assert!((r.impulse[0][1]-1.0).abs()<1e-12);
+    }
+}
+
+#[cfg(test)]
+mod quality_tests{
+    use super::*;
+    #[test] fn oscillatory_reference(){
+        let r=simulate(&Transfer{b:vec![1.0],a:vec![1.0,0.4,1.0]}).unwrap();
+        let expected=100.0*(-std::f64::consts::PI*0.2/(1.0_f64-0.04).sqrt()).exp();
+        assert!((r.overshoot.unwrap()-expected).abs()<0.1);
+        assert!(r.settling.is_some());
+    }
+    #[test] fn negative_step_peak(){
+        let r=simulate(&Transfer{b:vec![-1.0],a:vec![1.0,0.4,1.0]}).unwrap();
+        assert!(r.peak[1]< -1.5);
+        assert!(r.overshoot.unwrap()>50.0);
+    }
+    #[test] fn constant_step(){
+        let r=simulate(&Transfer{b:vec![1.0,1.0],a:vec![1.0,1.0]}).unwrap();
+        assert!(r.settling.is_none() && r.overshoot.is_none());
     }
 }
