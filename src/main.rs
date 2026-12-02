@@ -4,16 +4,20 @@ use egui_plot::{Line, Plot, PlotPoints, VLine, HLine, Legend};
 use pid_synthesis::{parse, sweep, Candidate, Settings};
 use pid_synthesis::frequency::{response, FrequencyPoint};
 use std::time::Instant;
+use pid_synthesis::stability::{hurwitz, margins, Hurwitz, Margins};
+use pid_synthesis::resources::{memory, Memory};
 use pid_synthesis::time_response::{simulate, closed_loop, polynomial, Transfer, TimeResponse};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
-enum Tab { Frequency, Synthesis, Time, Comparison }
+enum Tab { Frequency, Synthesis, Time, Comparison, Stability }
 
 struct App {
     b: String, a: String, s: Settings,
     result: Vec<Candidate>, frequency: Vec<Option<FrequencyPoint>>,
     original: Option<(Transfer,TimeResponse)>,
     optimized: Vec<(String,Transfer,TimeResponse)>, time_errors: Vec<String>,
+    stability: Vec<(String,Result<Hurwitz,String>,Option<Result<Margins,String>>)>,
+    memory_before: Option<Memory>, memory_after: Option<Memory>,
     error: String, elapsed: f64, tab: Tab, revision: u64,
     calculated: Option<(String,String,Settings)>, log_time: bool,
 }
@@ -21,13 +25,15 @@ impl Default for App {
     fn default() -> Self {
         Self { b:"1".into(), a:"1; 3; 2".into(),
             s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
-            result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],error:String::new(),elapsed:0.0,
+            result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,error:String::new(),elapsed:0.0,
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
 }
 impl App {
     fn calculate(&mut self) {
+        self.memory_before=memory();
         let t=Instant::now();
+        self.stability.clear();
         self.result.clear(); self.frequency.clear(); self.error.clear();
         self.original=None; self.optimized.clear(); self.time_errors.clear();
         self.calculated=None; self.revision=self.revision.wrapping_add(1);
@@ -43,6 +49,7 @@ impl App {
                     Ok(v)=>{self.result=v;if self.result.is_empty(){self.error="Допустимые устойчивые решения не найдены".into();}},
                     Err(e)=>self.error=e,
                 }
+                self.stability.push(("Исходный объект".into(),hurwitz(&a),None));
                 let tf=Transfer{b:b.clone(),a:a.clone()};
                 match simulate(&tf){
                     Ok(r)=>self.original=Some((tf,r)),
@@ -53,6 +60,7 @@ impl App {
                 for (label,pid) in selected{
                     if let Some(pid)=pid{
                         let tf=closed_loop(&b,&a,pid);
+                        self.stability.push((label.into(),hurwitz(&tf.a),Some(margins(&b,&a,pid,self.s.start,self.s.end))));
                         match simulate(&tf){
                             Ok(r)=>self.optimized.push((label.into(),tf,r)),
                             Err(e)=>self.time_errors.push(format!("{label}: {e}")),
@@ -63,6 +71,7 @@ impl App {
             Err(e)=>self.error=e,
         }
         self.elapsed=t.elapsed().as_secs_f64();
+        self.memory_after=memory();
     }
     fn best(&self) -> (Option<&Candidate>,Option<&Candidate>) {
         (self.result.iter().min_by(|a,b|a.upper.total_cmp(&b.upper)),
@@ -81,6 +90,79 @@ impl App {
                 ui.label(label);ui.monospace(format!("{x:.5}"));ui.monospace(format!("{y:.5}"));ui.end_row();
             }
         });
+    }
+    fn stability_grid(&self,ui:&mut egui::Ui){
+        ui.heading("Проверка устойчивости");
+        ui.small("Матрица Гурвица построена для нормированного характеристического полинома. Почти нулевые миноры требуют дополнительной проверки.");
+        if self.stability.is_empty(){ui.label("Выполните расчёт.");}
+        for (label,h,m) in &self.stability{
+            ui.group(|ui|{
+                ui.heading(label);
+                match h{
+                    Ok(h)=>{
+                        ui.label(if h.uncertain{"Критерий Гурвица: неопределённый результат / возможная граница"}else if h.stable{"Критерий Гурвица: устойчива"}else{"Критерий Гурвица: не устойчива асимптотически"});
+                        let spectral=h.poles.iter().all(|z|z.re.is_finite()&&z.im.is_finite()&&z.re < -1e-9);
+                        ui.label(if spectral{"По полюсам: устойчива"}else{"По полюсам: нет подтверждения асимптотической устойчивости"});
+                        Plot::new(("poles",label,self.revision)).height(220.0).data_aspect(1.0)
+                            .x_axis_label("Re(s)").y_axis_label("Im(s)").show(ui,|p|{
+                            p.vline(VLine::new(0.0).color(egui::Color32::GRAY));
+                            p.hline(HLine::new(0.0).color(egui::Color32::GRAY));
+                            let points:Vec<[f64;2]>=h.poles.iter().filter(|z|z.re.is_finite()&&z.im.is_finite()).map(|z|[z.re,z.im]).collect();
+                            p.points(egui_plot::Points::new(points).radius(5.0_f32).color(egui::Color32::LIGHT_BLUE));
+                        });
+                        egui::CollapsingHeader::new("Полюса и матрица Гурвица").id_salt((label,"matrix")).default_open(true).show(ui,|ui|{
+                            egui::Grid::new((label,"poles_table")).striped(true).show(ui,|ui|{
+                                ui.strong("№");ui.strong("Re(s)");ui.strong("Im(s)");ui.end_row();
+                                for (i,z) in h.poles.iter().enumerate(){
+                                    ui.label((i+1).to_string());ui.monospace(format!("{:.6}",z.re));ui.monospace(format!("{:.6}",z.im));ui.end_row();
+                                }
+                            });
+                            ui.label("Матрица Гурвица");
+                            egui::ScrollArea::horizontal().id_salt((label,"matrix_scroll")).show(ui,|ui|{
+                                egui::Grid::new((label,"matrix_table")).striped(true).show(ui,|ui|{
+                                    for i in 0..h.matrix.nrows(){
+                                        for j in 0..h.matrix.ncols(){ui.monospace(format!("{:.5}",h.matrix[(i,j)]));}
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                            egui::Grid::new((label,"minors")).striped(true).show(ui,|ui|{
+                                ui.strong("Минор");ui.strong("Определитель");ui.end_row();
+                                for (i,d) in h.minors.iter().enumerate(){
+                                    ui.label(format!("Δ{}",i+1));ui.monospace(format!("{d:.6e}"));ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    Err(e)=>{ui.label(e);}
+                }
+                if let Some(m)=m{
+                    ui.separator();ui.strong("Классические запасы разомкнутой системы W(s)R(s)");
+                    if let Some((_,_,s))=&self.calculated{
+                        ui.label(format!("Задано: λ = {:.5}; φ = {:.5}°; диапазон ω: {:.5}–{:.5} рад/с",s.gain,s.phase_deg,s.start,s.end));
+                    }
+                    match m{
+                        Ok(m)=>{
+                            egui::Grid::new((label,"margins")).striped(true).show(ui,|ui|{
+                                ui.strong("Запас");ui.strong("ω, рад/с");ui.strong("Значение");ui.end_row();
+                                for c in &m.gain{
+                                    ui.label("Амплитудный");ui.monospace(format!("{:.6}",c.omega));ui.monospace(format!("{:.6} ({:.3} дБ)",c.margin,20.0*c.margin.log10()));ui.end_row();
+                                }
+                                for c in &m.phase{
+                                    ui.label("Фазовый");ui.monospace(format!("{:.6}",c.omega));ui.monospace(format!("{:.6}°",c.margin));ui.end_row();
+                                }
+                            });
+                            if m.gain.is_empty(){ui.label("Амплитудный запас: пересечение не найдено в диапазоне.");}
+                            if m.phase.is_empty(){ui.label("Фазовый запас: пересечение не найдено в диапазоне.");}
+                            if m.singular{ui.label("Обнаружены особые точки или разрывы.");}
+                            ui.small("Численная проверка по сетке: возможны пропущенные касания и пересечения вне диапазона. Запасы сами по себе не доказывают устойчивость.");
+                        }
+                        Err(e)=>{ui.label(e);}
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
     }
     fn time_grid(&self,ui:&mut egui::Ui){
         for e in &self.time_errors {ui.colored_label(egui::Color32::LIGHT_RED,e);}
@@ -243,7 +325,7 @@ impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.heading("Частотно-аналитический синтез ПИД-регулятора");
-            ui.label("Версия 0.3 — частотные и временные характеристики");
+            ui.label("Версия 0.4 — анализ устойчивости и ресурсы");
         });
         egui::SidePanel::left("parameters").resizable(true).default_width(330.0).min_width(290.0).show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
@@ -266,15 +348,23 @@ impl eframe::App for App {
                 ui.separator();
                 ui.label(format!("Время: {:.4} с",self.elapsed));
                 ui.label(format!("Допустимых решений: {}",self.result.len()));
+                if let Some(m)=self.memory_after{
+                    ui.label(format!("Рабочий набор после расчёта: {:.2} МиБ",m.current as f64/1048576.0));
+                    ui.label(format!("Пик за жизнь процесса: {:.2} МиБ",m.peak as f64/1048576.0));
+                    if let Some(b)=self.memory_before{
+                        ui.label(format!("Изменение рабочего набора: {:+.2} МиБ",(m.current as f64-b.current as f64)/1048576.0));
+                    }
+                }else if self.calculated.is_some(){ui.small("Данные о памяти недоступны.");}
                 self.results(ui);
             });
         });
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.horizontal(|ui|{
+            ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut self.tab,Tab::Frequency,"Частотные характеристики");
                 ui.selectable_value(&mut self.tab,Tab::Synthesis,"Синтез");
                 ui.selectable_value(&mut self.tab,Tab::Time,"Временные");
                 ui.selectable_value(&mut self.tab,Tab::Comparison,"Сравнение систем");
+                ui.selectable_value(&mut self.tab,Tab::Stability,"Устойчивость");
             });
             ui.separator();
             if self.tab==Tab::Synthesis {
@@ -290,6 +380,7 @@ impl eframe::App for App {
                     Tab::Synthesis if !self.result.is_empty()=>self.synthesis_grid(ui),
                     Tab::Time=>self.time_grid(ui),
                     Tab::Comparison=>self.comparison(ui),
+                    Tab::Stability=>self.stability_grid(ui),
                     _=>{ui.label("Нет данных для построения графиков. Выполните расчёт.");}
                 }
             });
