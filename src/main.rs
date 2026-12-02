@@ -4,7 +4,7 @@ use egui_plot::{Line, Plot, PlotPoints, VLine, HLine, Legend};
 use pid_synthesis::{parse, scan, Candidate, Settings, ScanPoint};
 use pid_synthesis::frequency::{response, FrequencyPoint};
 use std::time::Instant;
-use pid_synthesis::project::{encode,decode,spectrum,validate};
+use pid_synthesis::project::{encode,decode,spectrum,validate,decimal};
 use std::io::Write;
 use pid_synthesis::experiments::{EXAMPLES, settings};
 use pid_synthesis::stability::{hurwitz, margins, Hurwitz, Margins};
@@ -24,6 +24,7 @@ struct App {
     memory_before: Option<Memory>, memory_after: Option<Memory>,
     export_path:String, export_status:String,
     project_path:String, project_status:String, export_kind:usize, log_frequency:bool,
+    light_theme:bool, bundle_path:String, bundle_status:String,
     error: String, elapsed: f64, tab: Tab, revision: u64,
     calculated: Option<(String,String,Settings)>, log_time: bool,
 }
@@ -31,7 +32,7 @@ impl Default for App {
     fn default() -> Self {
         Self { b:"1".into(), a:"1; 3; 2".into(),
             s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
-            samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,export_path:"synthesis.csv".into(),export_status:String::new(),project_path:"parameters.pid".into(),project_status:String::new(),export_kind:0,log_frequency:false,error:String::new(),elapsed:0.0,
+            samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,export_path:"synthesis.csv".into(),export_status:String::new(),project_path:"parameters.pid".into(),project_status:String::new(),export_kind:0,log_frequency:false,light_theme:false,bundle_path:"experiment".into(),bundle_status:String::new(),error:String::new(),elapsed:0.0,
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
 }
@@ -39,6 +40,7 @@ impl App {
     fn calculate(&mut self) {
         self.memory_before=memory();
         let t=Instant::now();
+        self.bundle_status.clear();
         self.stability.clear();
         self.export_status.clear();self.samples.clear(); self.result.clear(); self.frequency.clear(); self.error.clear();
         self.original=None; self.optimized.clear(); self.time_errors.clear();
@@ -100,13 +102,15 @@ impl App {
     }
     fn export_selected(&self)->Result<(),String>{
         if !self.results_current(){return Err("Выполните расчёт для текущих параметров".into());}
-        if self.export_kind==0{return self.export_csv(&self.export_path);}
-        let path=&self.export_path;
+        self.export_data(self.export_kind,&self.export_path)
+    }
+    fn export_data(&self,kind:usize,path:&str)->Result<(),String>{
+        if kind==0{return self.export_csv(path);}
         let number=|v:f64|if v.is_finite(){v.to_string()}else{String::new()};
         let opt=|v:Option<f64>|v.map_or(String::new(),number);
         let mut out=Vec::<u8>::new();
         let result:std::io::Result<()>= (||{
-            match self.export_kind{
+            match kind{
                 1=>{
                     writeln!(out,"omega;real;imag;amplitude;phase_deg;db")?;
                     for p in self.frequency.iter().flatten(){
@@ -139,6 +143,43 @@ impl App {
         })();
         result.map_err(|e|e.to_string())?;
         std::fs::write(path,out).map_err(|e|e.to_string())
+    }
+    fn export_bundle(&self)->Result<(),String>{
+        if !self.results_current()||self.samples.is_empty(){return Err("Выполните расчёт синтеза для текущих параметров".into());}
+        let path=std::path::Path::new(&self.bundle_path);
+        // Не перезаписываем существующую папку эксперимента.
+        std::fs::create_dir(path).map_err(|e|format!("Не удалось создать новую папку: {e}"))?;
+        let result=(||{
+            std::fs::write(path.join("parameters.pid"),encode(&self.b,&self.a,self.s)?).map_err(|e|e.to_string())?;
+            for (i,name) in ["synthesis.csv","frequency.csv","time.csv","summary.csv"].iter().enumerate(){
+                let file=path.join(name);
+                self.export_data(i,file.to_str().ok_or("Некорректный путь")?)?;
+            }
+            let mut notes=String::new();
+            notes.push_str(&format!("Расчёт, версия {}\nВремя: {} с\nДопустимых решений: {} из {}\n",env!("CARGO_PKG_VERSION"),decimal(self.elapsed),self.result.len(),self.samples.len()));
+            if !self.error.is_empty(){notes.push_str(&format!("Синтез: {}\n",self.error));}
+            for e in &self.time_errors{notes.push_str(&format!("{e}\n"));}
+            for (label,h,m) in &self.stability{
+                notes.push_str(&format!("\n{label}\n"));
+                match h{
+                    Ok(h)=>{notes.push_str(&format!("Гурвиц: stable={}, uncertain={}\n",h.stable,h.uncertain));for z in &h.poles{notes.push_str(&format!("Полюс: {} + ({})j\n",decimal(z.re),decimal(z.im)));}}
+                    Err(e)=>notes.push_str(&format!("{e}\n"))
+                }
+                if let Some(m)=m{
+                    match m{
+                        Ok(m)=>{for c in &m.gain{notes.push_str(&format!("Амплитудный запас {} при ω={}\n",decimal(c.margin),decimal(c.omega)));}
+                            for c in &m.phase{notes.push_str(&format!("Фазовый запас {}° при ω={}\n",decimal(c.margin),decimal(c.omega)));}
+                            if m.gain.is_empty(){notes.push_str("Амплитудное пересечение не найдено в диапазоне.\n");}
+                            if m.phase.is_empty(){notes.push_str("Фазовое пересечение не найдено в диапазоне.\n");}
+                            if m.singular{notes.push_str("Обнаружены особые точки.\n");}
+                        }
+                        Err(e)=>notes.push_str(&format!("{e}\n"))
+                    }
+                }
+            }
+            std::fs::write(path.join("notes.txt"),notes).map_err(|e|e.to_string())
+        })();
+        result.map_err(|e:String|format!("{e}. Папка могла сохраниться частично."))
     }
     fn responses(&self)->Vec<(&str,&TimeResponse)>{
         let mut rows=Vec::new();
@@ -241,7 +282,7 @@ impl App {
                                     ui.label("Амплитудный");ui.monospace(decimal(c.omega));ui.monospace(format!("{} ({} дБ)",decimal(c.margin),decimal(20.0*c.margin.log10())));ui.end_row();
                                 }
                                 for c in &m.phase{
-                                    ui.label("Фазовый");ui.monospace(format!("{:.6}",c.omega));ui.monospace(format!("{}°",decimal(c.margin)));ui.end_row();
+                                    ui.label("Фазовый");ui.monospace(decimal(c.omega));ui.monospace(format!("{}°",decimal(c.margin)));ui.end_row();
                                 }
                             });
                             if m.gain.is_empty(){ui.label("Амплитудный запас: пересечение не найдено в диапазоне.");}
@@ -407,16 +448,6 @@ fn transfer_label(ui:&mut egui::Ui,name:&str,tf:&Transfer){
         });
     });
 }
-/// Обычная десятичная запись без экспоненты и лишних нулей.
-fn decimal(v:f64)->String{
-    if !v.is_finite(){return "не определено".into();}
-    if v==0.0{return "0".into();}
-    // Для малых ненулевых чисел сохраняем значащие цифры вместо округления до нуля.
-    let digits=if v.abs()<1e-6{(5.0-v.abs().log10().floor()) as usize}else{6};
-    let s=format!("{v:.digits$}");
-    let s=s.trim_end_matches('0').trim_end_matches('.');
-    if s=="-0"{"0".into()}else{s.to_owned()}
-}
 fn optional(x:Option<f64>)->String{x.map_or("не определено".into(),decimal)}
 
 #[cfg(test)]
@@ -450,7 +481,7 @@ fn time_plot(ui:&mut egui::Ui,id:impl std::hash::Hash,label:&str,r:&TimeResponse
                     p.hline(HLine::new(y-d).color(egui::Color32::GRAY));
                 }
                 if let Some(t)=r.settling{p.vline(VLine::new(t).color(egui::Color32::LIGHT_GREEN).name("tу"));}
-                if r.stable {p.points(egui_plot::Points::new(vec![r.peak]).radius(4.0_f32).color(egui::Color32::LIGHT_RED).name("Максимум"));}
+                if r.stable {p.points(egui_plot::Points::new(vec![r.peak]).radius(4.0_f32).color(egui::Color32::LIGHT_RED).name("Экстремум в направлении отклика"));}
             }
         });
     });
@@ -477,7 +508,13 @@ impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.heading("Частотно-аналитический синтез ПИД-регулятора");
-            ui.label("Версия 0.6 — сохранение и экспорт");
+            ui.horizontal(|ui|{
+                ui.label("Версия 0.7 — подготовка экспериментов");
+                if ui.checkbox(&mut self.light_theme,"Светлая тема").changed(){
+                    ctx.set_visuals(if self.light_theme{egui::Visuals::light()}else{egui::Visuals::dark()});
+                }
+                if ui.button("Сбросить масштаб графиков").clicked(){self.revision=self.revision.wrapping_add(1);}
+            });
         });
         egui::SidePanel::left("parameters").resizable(true).default_width(330.0).min_width(290.0).show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
@@ -510,7 +547,7 @@ impl eframe::App for App {
                     }
                 }
                 ui.separator();
-                ui.label(format!("Время: {:.4} с",self.elapsed));
+                ui.label(format!("Время: {} с",decimal(self.elapsed)));
                 ui.label(format!("Допустимых решений: {} из {}",self.result.len(),self.samples.len()));
                 if !self.samples.is_empty(){
                     for (key,label) in [("negative_pid","Отрицательные коэффициенты"),("unstable_or_boundary","Неустойчивость / граница"),("undefined","Неопределённые значения")]{
@@ -556,6 +593,15 @@ impl eframe::App for App {
                 }
                 ui.small("Путь относительно рабочей папки или абсолютный. Существующий файл будет перезаписан.");
                 ui.label(&self.export_status);
+                ui.separator();
+                ui.collapsing("Пакет эксперимента",|ui|{
+                    ui.text_edit_singleline(&mut self.bundle_path);
+                    if ui.add_enabled(self.results_current()&&!self.samples.is_empty(),egui::Button::new("Сохранить весь эксперимент")).clicked(){
+                        self.bundle_status=match self.export_bundle(){Ok(())=>format!("Сохранено: {}",self.bundle_path),Err(e)=>e};
+                    }
+                    ui.small("Новая папка: параметры, четыре CSV и notes.txt. Существующая папка не перезаписывается.");
+                    ui.label(&self.bundle_status);
+                });
             });
         });
         egui::CentralPanel::default().show(ctx,|ui|{
@@ -566,6 +612,10 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab,Tab::Comparison,"Сравнение систем");
                 ui.selectable_value(&mut self.tab,Tab::Stability,"Устойчивость");
             });
+            if let Some((b,a,s))=&self.calculated{
+                ui.label(format!("Расчёт: B(s) = [{}]; A(s) = [{}]; λ = {}; φ = {}°; c₁ = {}",b,a,decimal(s.gain),decimal(s.phase_deg),decimal(s.c1)));
+                if !self.results_current(){ui.colored_label(egui::Color32::from_rgb(210,140,40),"Показаны результаты предыдущего расчёта");}
+            }
             ui.separator();
             if self.tab==Tab::Synthesis {
                 ui.horizontal(|ui|{
