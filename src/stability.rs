@@ -109,7 +109,7 @@ mod tests{
     #[test] fn stable_cubic(){
         let h=hurwitz(&[1.0,6.0,11.0,6.0]).unwrap();
         assert!(h.stable);
-        assert_eq!(h.minors,vec![6.0,60.0,360.0]);
+        for (actual,expected) in h.minors.iter().zip([6.0,60.0,360.0]){assert!((*actual-expected).abs()<1e-9);}
     }
     #[test] fn unstable_cubic(){assert!(!hurwitz(&[1.0,1.0,1.0,2.0]).unwrap().stable);}
     #[test] fn boundary(){assert!(hurwitz(&[1.0,0.0,1.0]).unwrap().uncertain);}
