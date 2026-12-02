@@ -510,7 +510,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.heading("Частотно-аналитический синтез ПИД-регулятора");
             ui.horizontal(|ui|{
-                ui.label("Версия 0.7 — подготовка экспериментов");
+                ui.label(format!("Версия {} — частотно-аналитический синтез",env!("CARGO_PKG_VERSION")));
                 if ui.checkbox(&mut self.light_theme,"Светлая тема").changed(){
                     ctx.set_visuals(if self.light_theme{egui::Visuals::light()}else{egui::Visuals::dark()});
                 }
