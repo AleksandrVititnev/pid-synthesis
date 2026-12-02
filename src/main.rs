@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints, VLine, HLine, Legend};
-use pid_synthesis::{parse, sweep, Candidate, Settings};
+use pid_synthesis::{parse, scan, Candidate, Settings, ScanPoint};
 use pid_synthesis::frequency::{response, FrequencyPoint};
 use std::time::Instant;
+use pid_synthesis::experiments::{EXAMPLES, settings};
 use pid_synthesis::stability::{hurwitz, margins, Hurwitz, Margins};
 use pid_synthesis::resources::{memory, Memory};
 use pid_synthesis::time_response::{simulate, closed_loop, polynomial, Transfer, TimeResponse};
@@ -13,6 +14,7 @@ enum Tab { Frequency, Synthesis, Time, Comparison, Stability }
 
 struct App {
     b: String, a: String, s: Settings,
+    samples: Vec<ScanPoint>, preset: Option<usize>,
     result: Vec<Candidate>, frequency: Vec<Option<FrequencyPoint>>,
     original: Option<(Transfer,TimeResponse)>,
     optimized: Vec<(String,Transfer,TimeResponse)>, time_errors: Vec<String>,
@@ -25,7 +27,7 @@ impl Default for App {
     fn default() -> Self {
         Self { b:"1".into(), a:"1; 3; 2".into(),
             s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
-            result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,error:String::new(),elapsed:0.0,
+            samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,error:String::new(),elapsed:0.0,
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
 }
@@ -34,7 +36,7 @@ impl App {
         self.memory_before=memory();
         let t=Instant::now();
         self.stability.clear();
-        self.result.clear(); self.frequency.clear(); self.error.clear();
+        self.samples.clear(); self.result.clear(); self.frequency.clear(); self.error.clear();
         self.original=None; self.optimized.clear(); self.time_errors.clear();
         self.calculated=None; self.revision=self.revision.wrapping_add(1);
         let input=parse(&self.b).and_then(|b|parse(&self.a).map(|a|(b,a)));
@@ -45,8 +47,8 @@ impl App {
                     Ok(v)=>self.frequency=v,
                     Err(e)=>self.error=e,
                 }
-                match sweep(&b,&a,self.s) {
-                    Ok(v)=>{self.result=v;if self.result.is_empty(){self.error="Допустимые устойчивые решения не найдены".into();}},
+                match scan(&b,&a,self.s) {
+                    Ok(v)=>{self.samples=v.points;self.result=v.candidates;if self.result.is_empty(){self.error="Допустимые устойчивые решения не найдены".into();}},
                     Err(e)=>self.error=e,
                 }
                 self.stability.push(("Исходный объект".into(),hurwitz(&a),None));
@@ -190,7 +192,7 @@ impl App {
                 let candidate=if label=="min t"{t}else{o};
                 if let Some(c)=candidate{
                     transfer_label(ui,"R(s)",&Transfer{b:vec![c.pid.kd,c.pid.kp,c.pid.ki],a:vec![1.0,0.0]});
-                    ui.label(format!("Спектральные оценки: {:.5} ≤ t ≤ {:.5} с; σ ≈ {:.5}%",c.lower,c.upper,c.overshoot));
+                    ui.label(format!("Спектральные оценки: t min = {}; t max = {} с; σ оц = {}%",decimal(c.lower),decimal(c.upper),decimal(c.overshoot)));
                 }
                 transfer_label(ui,"Wз(s)",tf);
                 metrics(ui,r);
@@ -242,14 +244,30 @@ impl App {
         }
     }
     fn synthesis_grid(&self,ui:&mut egui::Ui) {
-        let charts:[(&str,&str,fn(&Candidate)->f64,bool);5]=[
-            ("kp","Kп",|c|c.pid.kp,false),("kd","Kд",|c|c.pid.kd,false),
+        let charts:[(&str,&str,fn(&Candidate)->f64,bool);3]=[
             ("lower","Нижняя оценка времени, с",|c|c.lower,true),
             ("upper","Верхняя оценка времени, с",|c|c.upper,true),
             ("overshoot","Оценка перерегулирования, %",|c|c.overshoot,false),
         ];
         let (t,o)=self.best();
         let opt=t.zip(o).map(|(t,o)|(t.omega,o.omega));
+        ui.label("Коэффициенты регулятора по всем вычислимым частотам (включая отклонённые варианты)");
+        let coefficients:[(&str,fn(&pid_synthesis::Pid)->f64);2]=[("Kп",|p|p.kp),("Kд",|p|p.kd)];
+        let cols=if ui.available_width()>=600.0 {2} else {1};
+        for chunk in coefficients.chunks(cols){
+            ui.columns(chunk.len(),|columns|{
+                for (cell,(name,get)) in columns.iter_mut().zip(chunk.iter().copied()){
+                    let mut segments=Vec::new();let mut current=Vec::new();
+                    for p in &self.samples{
+                        if let Some(pid)=p.pid{current.push([p.omega,get(&pid)]);}
+                        else if !current.is_empty(){segments.push(std::mem::take(&mut current));}
+                    }
+                    if !current.is_empty(){segments.push(current);}
+                    chart(cell,("all_coeff",name,self.revision),name,"ω, рад/с",segments,opt);
+                }
+            });
+        }
+        ui.label("Спектральные оценки только для допустимых устойчивых систем");
         let step=self.calculated.as_ref().map_or(self.s.step,|(_,_,s)|s.step);
         let cols=if ui.available_width()>=600.0 {2} else {1};
         for chunk in charts.chunks(cols) {
@@ -276,7 +294,14 @@ impl App {
 }
 
 fn transfer_label(ui:&mut egui::Ui,name:&str,tf:&Transfer){
-    ui.label(format!("{name} = ({}) / ({})",polynomial(&tf.b),polynomial(&tf.a)));
+    ui.horizontal(|ui|{
+        ui.label(format!("{name} ="));
+        ui.vertical_centered(|ui|{
+            ui.label(polynomial(&tf.b));
+            ui.separator();
+            ui.label(polynomial(&tf.a));
+        });
+    });
 }
 /// Обычная десятичная запись без экспоненты и лишних нулей.
 fn decimal(v:f64)->String{
@@ -348,11 +373,23 @@ impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.heading("Частотно-аналитический синтез ПИД-регулятора");
-            ui.label("Версия 0.4 — анализ устойчивости и ресурсы");
+            ui.label("Версия 0.5 — эксперименты и аудит");
         });
         egui::SidePanel::left("parameters").resizable(true).default_width(330.0).min_width(290.0).show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
                 ui.heading("Исходные данные");
+                let mut picked=None;
+                egui::ComboBox::from_id_salt("experiment_presets")
+                    .selected_text(self.preset.map_or("Выбрать пример",|i|EXAMPLES[i].label))
+                    .show_ui(ui,|ui|{
+                        for (i,e) in EXAMPLES.iter().enumerate(){
+                            if ui.selectable_label(self.preset==Some(i),e.label).clicked(){picked=Some(i);}
+                        }
+                    });
+                if let Some(i)=picked{
+                    self.preset=Some(i);self.b="1".into();self.a=EXAMPLES[i].denominator.into();self.s=settings();
+                }
+                ui.small("Выбор примера заполняет параметры; затем выполните расчёт.");
                 egui::Grid::new("input_grid").num_columns(2).spacing([8.0,8.0]).show(ui,|ui|{
                     ui.label("B(s)");ui.add(egui::TextEdit::singleline(&mut self.b).desired_width(140.0));ui.end_row();
                     ui.label("A(s)");ui.add(egui::TextEdit::singleline(&mut self.a).desired_width(140.0));ui.end_row();
@@ -370,7 +407,12 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.label(format!("Время: {:.4} с",self.elapsed));
-                ui.label(format!("Допустимых решений: {}",self.result.len()));
+                ui.label(format!("Допустимых решений: {} из {}",self.result.len(),self.samples.len()));
+                if !self.samples.is_empty(){
+                    for (key,label) in [("negative_pid","Отрицательные коэффициенты"),("unstable_or_boundary","Неустойчивость / граница"),("undefined","Неопределённые значения")]{
+                        ui.label(format!("{label}: {}",self.samples.iter().filter(|p|p.status==key).count()));
+                    }
+                }
                 if let Some(m)=self.memory_after{
                     ui.label(format!("Рабочий набор после расчёта: {:.2} МиБ",m.current as f64/1048576.0));
                     ui.label(format!("Пик за жизнь процесса: {:.2} МиБ",m.peak as f64/1048576.0));
@@ -400,7 +442,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().id_salt("charts_scroll").show(ui,|ui|{
                 match self.tab {
                     Tab::Frequency if !self.frequency.is_empty()=>self.frequency_grid(ui),
-                    Tab::Synthesis if !self.result.is_empty()=>self.synthesis_grid(ui),
+                    Tab::Synthesis if !self.samples.is_empty()=>self.synthesis_grid(ui),
                     Tab::Time=>self.time_grid(ui),
                     Tab::Comparison=>self.comparison(ui),
                     Tab::Stability=>self.stability_grid(ui),
