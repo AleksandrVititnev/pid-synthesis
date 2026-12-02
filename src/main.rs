@@ -216,7 +216,7 @@ fn time_plot(ui:&mut egui::Ui,id:impl std::hash::Hash,label:&str,r:&TimeResponse
                     p.hline(HLine::new(y-d).color(egui::Color32::GRAY));
                 }
                 if let Some(t)=r.settling{p.vline(VLine::new(t).color(egui::Color32::LIGHT_GREEN).name("tу"));}
-                if r.stable {p.points(egui_plot::Points::new(vec![r.peak]).radius(4.0).color(egui::Color32::LIGHT_RED).name("Максимум"));}
+                if r.stable {p.points(egui_plot::Points::new(vec![r.peak]).radius(4.0_f32).color(egui::Color32::LIGHT_RED).name("Максимум"));}
             }
         });
     });
