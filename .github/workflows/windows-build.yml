@@ -78,27 +78,7 @@ jobs:
           $package = $metadata.packages | Where-Object { $_.name -eq 'pid-synthesis' } | Select-Object -First 1
           if (!$package) { throw "Package not found" }
           $version = $package.version
-          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?
-        run: cargo test --release --target x86_64-pc-windows-msvc
-      - name: Build executable
-        run: cargo build --release --target x86_64-pc-windows-msvc
-      - name: Prepare distribution
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/pid-synthesis.exe dist/
-          Copy-Item docs/user-guide.md dist/
-          $hash = (Get-FileHash dist/pid-synthesis.exe -Algorithm SHA256).Hash
-          "$hash  pid-synthesis.exe" | Set-Content dist/SHA256.txt -Encoding ascii
-          "Source commit: ${{ steps.source.outputs.sha }}" | Set-Content dist/BUILD.txt -Encoding ascii
-      - name: Upload Windows application
-        uses: actions/upload-artifact@v4
-        with:
-          name: pid-synthesis-windows-x64
-          path: dist/
-          if-no-files-found: error
-          retention-days: 30
-) { throw "Unsupported version format" }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "Unsupported version format" }
           if ($env:PUBLISH_RELEASE -eq 'true' -and $env:REQUESTED_VERSION -cne $version) {
             throw "Requested version must match Cargo.toml: $version"
           }
