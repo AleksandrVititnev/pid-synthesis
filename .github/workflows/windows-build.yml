@@ -1,0 +1,50 @@
+name: Windows Release Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/windows-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+      - name: Run tests
+        run: cargo test --release --target x86_64-pc-windows-msvc
+      - name: Build executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Prepare distribution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/pid-synthesis.exe dist/
+          Copy-Item docs/user-guide.md dist/
+          $hash = (Get-FileHash dist/pid-synthesis.exe -Algorithm SHA256).Hash
+          "$hash  pid-synthesis.exe" | Set-Content dist/SHA256.txt -Encoding ascii
+      - name: Upload Windows application
+        uses: actions/upload-artifact@v4
+        with:
+          name: pid-synthesis-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
