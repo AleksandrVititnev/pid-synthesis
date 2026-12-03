@@ -21,10 +21,23 @@ jobs:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          persist-credentials: false
+      - name: Checkout SHA-256 repository
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          if ($LASTEXITCODE -ne 0) { throw "Git init failed" }
+          git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { throw "Git remote failed" }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
+          Write-Output "::add-mask::$auth"
+          git -c "http.extraHeader=AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin refs/heads/main
+          if ($LASTEXITCODE -ne 0) { throw "Git fetch failed" }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Git checkout failed" }
+          git log -1 --format=%H
+          if (!(Test-Path Cargo.toml)) { throw "Cargo.toml missing" }
       - name: Prepare Rust
         shell: pwsh
         run: |
