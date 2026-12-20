@@ -3,25 +3,22 @@ use num_complex::Complex64 as C;
 
 pub fn validate(b:&str,a:&str,s:Settings)->Result<(),String>{
     let b=parse(b)?;let a=parse(a)?;
-    if a.len()<2 || a.len()>32 || b.len()>=a.len(){return Err("Требуется строго правильный объект порядка 1–31".into());}
-    if [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step].iter().any(|v|!v.is_finite())
-        || s.gain<=0.0 || s.c1<=0.0 || s.start<=0.0 || s.end<s.start || s.step<=0.0
-        || ((s.end-s.start)/s.step).floor()+1.0>200_000.0 {
-        return Err("Некорректные параметры частотного поиска (не более 200000 точек)".into());
-    }
+    if a.len()<2 || a.len()>32 || b.len()>a.len(){return Err("Требуется правильный объект порядка 1–31".into());}
+    crate::grid_count(s)?;
     Ok(())
 }
 pub fn encode(b:&str,a:&str,s:Settings)->Result<String,String>{
     validate(b,a,s)?;
     let coeff=|v:&str|->Result<String,String>{Ok(parse(v)?.iter().map(|v|v.to_string()).collect::<Vec<_>>().join("; "))};
-    Ok(format!("PID-SYNTHESIS-1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+    let header = if s.allow_negative { "PID-SYNTHESIS-2-SIGNED" } else { "PID-SYNTHESIS-1" };
+    Ok(format!("{header}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         coeff(b)?,coeff(a)?,s.gain,s.phase_deg,s.c1,s.start,s.end,s.step))
 }
 pub fn decode(content:&str)->Result<(String,String,Settings),String>{
     let lines:Vec<_>=content.lines().collect();
-    if lines.len()!=9 || lines[0].trim()!="PID-SYNTHESIS-1"{return Err("Неизвестный формат файла параметров".into());}
+    if lines.len()!=9 || !matches!(lines[0].trim(),"PID-SYNTHESIS-1" | "PID-SYNTHESIS-2-SIGNED"){return Err("Неизвестный формат файла параметров".into());}
     let read=|i:usize|lines[i].trim().replace(',',".").parse::<f64>().map_err(|_|"Некорректное число в файле".to_string());
-    let s=Settings{gain:read(3)?,phase_deg:read(4)?,c1:read(5)?,start:read(6)?,end:read(7)?,step:read(8)?};
+    let s=Settings{gain:read(3)?,phase_deg:read(4)?,c1:read(5)?,start:read(6)?,end:read(7)?,step:read(8)?,allow_negative:lines[0].trim()=="PID-SYNTHESIS-2-SIGNED"};
     validate(lines[1],lines[2],s)?;
     Ok((lines[1].into(),lines[2].into(),s))
 }
@@ -32,7 +29,14 @@ pub fn spectrum(poles:&[C])->Option<Spectrum>{
     if poles.is_empty() || poles.iter().any(|z|!z.re.is_finite()||!z.im.is_finite()||z.re>=-1e-9){return None;}
     let eta=poles.iter().map(|z|-z.re).fold(f64::INFINITY,f64::min);
     let gamma=poles.iter().map(|z|-z.re).fold(0.0,f64::max);
-    let mu=poles.iter().filter(|z|z.im.abs()>1e-8).max_by(|a,b|a.re.total_cmp(&b.re)).map_or(0.0,|z|z.im.abs()/(-z.re));
+    // ωк берём у ближайшей к мнимой оси комплексной пары.
+    // При равном затухании используем большую частоту. η относится
+    // ко всему спектру, включая вещественные полюса (пункт 13).
+    let omega_k = poles.iter()
+        .filter(|z| z.im.abs() > 1e-8)
+        .max_by(|a,b| a.re.total_cmp(&b.re).then_with(|| a.im.abs().total_cmp(&b.im.abs())))
+        .map_or(0.0, |z| z.im.abs());
+    let mu = omega_k / eta;
     Some(Spectrum{eta,gamma,mu,stiffness:gamma/eta})
 }
 #[cfg(test)]
