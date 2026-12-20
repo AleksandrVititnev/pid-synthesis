@@ -8,7 +8,7 @@ pub const EXAMPLES:[Example;6]=[
     Example{label:"Неустойчивый, порядок 3",denominator:"1; 2.7; -0.88; 0.06"},
     Example{label:"Неустойчивый, порядок 4",denominator:"1; 12.7; 26.12; -8.74; 0.6"},
 ];
-pub fn settings()->Settings{Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01}}
+pub fn settings()->Settings{Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01,allow_negative:false}}
 #[cfg(test)]
 mod tests{
     use super::*;

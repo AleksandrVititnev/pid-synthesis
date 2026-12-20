@@ -31,7 +31,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self { b:"1".into(), a:"1; 3; 2".into(),
-            s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01},
+            s:Settings{gain:2.0,phase_deg:45.0,c1:1.0,start:0.01,end:100.0,step:0.01,allow_negative:false},
             samples:vec![],preset:None,result:vec![],frequency:vec![],original:None,optimized:vec![],time_errors:vec![],stability:vec![],memory_before:None,memory_after:None,export_path:"synthesis.csv".into(),export_status:String::new(),project_path:"parameters.pid".into(),project_status:String::new(),export_kind:0,log_frequency:false,light_theme:false,bundle_path:"experiment".into(),bundle_status:String::new(),error:String::new(),elapsed:0.0,
             tab:Tab::Frequency,revision:0,calculated:None,log_time:false }
     }
@@ -110,7 +110,7 @@ impl App {
     }
     fn results_current(&self)->bool{
         self.calculated.as_ref().is_some_and(|(b,a,s)|b==&self.b && a==&self.a &&
-            [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step]==[self.s.gain,self.s.phase_deg,self.s.c1,self.s.start,self.s.end,self.s.step])
+            s.allow_negative == self.s.allow_negative && [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step]==[self.s.gain,self.s.phase_deg,self.s.c1,self.s.start,self.s.end,self.s.step])
     }
     fn export_selected(&self)->Result<(),String>{
         if !self.results_current(){return Err("Выполните расчёт для текущих параметров".into());}
@@ -169,6 +169,7 @@ impl App {
             }
             let mut notes=String::new();
             notes.push_str(&format!("Расчёт, версия {}\nВремя: {} с\nДопустимых решений: {} из {}\n",env!("CARGO_PKG_VERSION"),decimal(self.elapsed),self.result.len(),self.samples.len()));
+            notes.push_str(&format!("Отрицательные коэффициенты разрешены: {}\nμ = |Im(sк)|/η, η = −max Re(s) по всем полюсам. Спектральные оценки приближённые.\n",self.s.allow_negative));
             if !self.error.is_empty(){notes.push_str(&format!("Синтез: {}\n",self.error));}
             for e in &self.time_errors{notes.push_str(&format!("{e}\n"));}
             for (label,h,m) in &self.stability{
@@ -179,11 +180,12 @@ impl App {
                 }
                 if let Some(m)=m{
                     match m{
-                        Ok(m)=>{for c in &m.gain{notes.push_str(&format!("Амплитудный запас {} при ω={}\n",decimal(c.margin),decimal(c.omega)));}
+                        Ok(m)=>{
+                            for note in m.warnings(self.s) {
+                                notes.push_str(&format!("Внимание: {note}\n"));
+                            }
+                            for c in &m.gain{notes.push_str(&format!("Амплитудный запас {} при ω={}\n",decimal(c.margin),decimal(c.omega)));}
                             for c in &m.phase{notes.push_str(&format!("Фазовый запас {}° при ω={}\n",decimal(c.margin),decimal(c.omega)));}
-                            if m.gain.is_empty(){notes.push_str("Амплитудное пересечение не найдено в диапазоне.\n");}
-                            if m.phase.is_empty(){notes.push_str("Фазовое пересечение не найдено в диапазоне.\n");}
-                            if m.singular{notes.push_str("Обнаружены особые точки.\n");}
                         }
                         Err(e)=>notes.push_str(&format!("{e}\n"))
                     }
@@ -222,6 +224,18 @@ impl App {
     fn results(&self,ui:&mut egui::Ui) {
         let (Some(t),Some(o))=self.best() else {return;};
         ui.heading("Результаты оптимизации");
+        if let Some((_,_,s)) = &self.calculated {
+            for (label,_,analysis) in &self.stability {
+                match analysis {
+                    Some(Ok(m)) => for note in m.warnings(*s) {
+                        ui.colored_label(ui.visuals().warn_fg_color, format!("{label} — {note}"));
+                    },
+                    Some(Err(err)) => { ui.colored_label(ui.visuals().warn_fg_color, format!("{label} — {err}")); }
+                    None => {}
+                }
+            }
+        }
+        ui.small("t min, t max и σ — спектральные оценки. Фактические значения см. в сравнении откликов.");
         egui::Grid::new("results_table").striped(true).num_columns(3).spacing([8.0,6.0]).show(ui,|ui|{
             ui.strong("Показатель");ui.strong("min t");ui.strong("min σ");ui.end_row();
             for (label,x,y) in [
@@ -244,6 +258,7 @@ impl App {
                     Ok(h)=>{
                         ui.label(if h.uncertain{"Критерий Гурвица: неопределённый результат / возможная граница"}else if h.stable{"Критерий Гурвица: устойчива"}else{"Критерий Гурвица: не устойчива асимптотически"});
                         if let Some(s)=spectrum(&h.poles){
+                            ui.small("μ = ωк/η. Частота ωк берётся у ближайшей комплексной пары, η — по всем полюсам.");
                             ui.label(format!("η = {}; γ = {}; μ = {}; γ/η = {}",decimal(s.eta),decimal(s.gamma),decimal(s.mu),decimal(s.stiffness)));
                         }
                         let spectral=h.poles.iter().all(|z|z.re.is_finite()&&z.im.is_finite()&&z.re < -1e-9);
@@ -288,6 +303,11 @@ impl App {
                     }
                     match m{
                         Ok(m)=>{
+                            if let Some((_,_,s)) = &self.calculated {
+                                for note in m.warnings(*s) {
+                                    ui.colored_label(ui.visuals().warn_fg_color, note);
+                                }
+                            }
                             egui::Grid::new((label,"margins")).striped(true).show(ui,|ui|{
                                 ui.strong("Запас");ui.strong("ω, рад/с");ui.strong("Значение");ui.end_row();
                                 for c in &m.gain{
@@ -297,9 +317,6 @@ impl App {
                                     ui.label("Фазовый");ui.monospace(decimal(c.omega));ui.monospace(format!("{}°",decimal(c.margin)));ui.end_row();
                                 }
                             });
-                            if m.gain.is_empty(){ui.label("Амплитудный запас: пересечение не найдено в диапазоне.");}
-                            if m.phase.is_empty(){ui.label("Фазовый запас: пересечение не найдено в диапазоне.");}
-                            if m.singular{ui.label("Обнаружены особые точки или разрывы.");}
                             ui.small("Численная проверка по сетке: возможны пропущенные касания и пересечения вне диапазона. Запасы сами по себе не доказывают устойчивость.");
                         }
                         Err(e)=>{ui.label(e);}
@@ -556,10 +573,12 @@ impl eframe::App for App {
                     }
                 });
                 ui.small("Коэффициенты — от старшей степени, через ; или пробел.");
+                ui.checkbox(&mut self.s.allow_negative,"Разрешить отрицательные коэффициенты ПИД");
+                ui.small("Для синтеза нужны степень B < степени A и конечное ненулевое W(0).");
                 if ui.button("Выполнить расчёт").clicked(){self.calculate();}
                 if !self.error.is_empty(){ui.colored_label(egui::Color32::LIGHT_RED,&self.error);}
                 if let Some((b,a,s))=&self.calculated {
-                    if b!=&self.b || a!=&self.a || [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step]!=[self.s.gain,self.s.phase_deg,self.s.c1,self.s.start,self.s.end,self.s.step] {
+                    if s.allow_negative != self.s.allow_negative || b!=&self.b || a!=&self.a || [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step]!=[self.s.gain,self.s.phase_deg,self.s.c1,self.s.start,self.s.end,self.s.step] {
                         ui.label("Параметры изменены. Выполните расчёт повторно.");
                     }
                 }

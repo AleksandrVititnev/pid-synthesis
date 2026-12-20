@@ -31,7 +31,7 @@ pub struct Pid { pub kp: f64, pub ki: f64, pub kd: f64 }
 #[derive(Clone, Debug)]
 pub struct Candidate { pub omega: f64, pub pid: Pid, pub lower: f64, pub upper: f64, pub overshoot: f64 }
 #[derive(Clone, Copy)]
-pub struct Settings { pub gain: f64, pub phase_deg: f64, pub c1: f64, pub start: f64, pub end: f64, pub step: f64 }
+pub struct Settings { pub gain: f64, pub phase_deg: f64, pub c1: f64, pub start: f64, pub end: f64, pub step: f64, pub allow_negative: bool }
 
 pub fn characteristic(b: &[f64], a: &[f64], pid: Pid) -> Vec<f64> {
     let mut sa = a.to_vec(); sa.push(0.0);
@@ -54,20 +54,49 @@ pub struct Scan {pub points:Vec<ScanPoint>,pub candidates:Vec<Candidate>}
 pub fn sweep(b:&[f64],a:&[f64],s:Settings)->Result<Vec<Candidate>,String>{
     scan(b,a,s).map(|r|r.candidates)
 }
+/// Общая сетка для валидации проекта и перебора. Округляем только
+/// в пределах погрешности арифметики возле целого числа шагов.
+pub(crate) fn grid_count(s: Settings) -> Result<usize, String> {
+    if [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step].iter().any(|v| !v.is_finite())
+        || s.gain <= 0.0 || s.c1 <= 0.0 || s.start <= 0.0 || s.end < s.start || s.step <= 0.0 {
+        return Err("Некорректные параметры поиска".into());
+    }
+    let q = (s.end - s.start) / s.step;
+    let nearest = q.round();
+    let steps = if (q - nearest).abs() <= 8.0 * f64::EPSILON * q.max(1.0) {
+        nearest
+    } else {
+        q.floor()
+    };
+    if !steps.is_finite() || steps >= 200_000.0 {
+        return Err("Слишком много частот: максимум 200000".into());
+    }
+    if steps >= 1.0 && s.start + s.step == s.start {
+        return Err("Шаг слишком мал для данного диапазона".into());
+    }
+    Ok(steps as usize + 1)
+}
+
 pub fn scan(b: &[f64], a: &[f64], s: Settings) -> Result<Scan, String> {
     if b.is_empty() || a.len()<2 || a.len()>32 || b.len()>=a.len() || b[0]==0.0 || a[0]==0.0 || b.iter().chain(a).any(|v| !v.is_finite()) {
         return Err("Требуется строго правильная передаточная функция порядка 1–31".into());
     }
-    if [s.gain,s.phase_deg,s.c1,s.start,s.end,s.step].iter().any(|v| !v.is_finite()) || s.gain<=0.0 || s.c1<=0.0 || s.start<=0.0 || s.end<s.start || s.step<=0.0 { return Err("Некорректные параметры поиска".into()); }
-    let count = ((s.end-s.start)/s.step).floor()+1.0;
-    if count>200_000.0 { return Err("Слишком много частот: максимум 200000".into()); }
+    let count = grid_count(s)?;
     let k = b[b.len()-1]/a[a.len()-1];
     let ki = 1.0/(k*s.c1);
-    if !k.is_finite() || k==0.0 || !ki.is_finite() || ki<0.0 { return Err("Формула пункта 10 требует допустимого ненулевого W(0) и Ki >= 0".into()); }
+    if !k.is_finite() || k == 0.0 || !ki.is_finite() || ki == 0.0 {
+        return Err("Пункт 10: нужны конечные ненулевые W(0) и Kи = 1/(W(0)·c₁). Проверьте свободные члены A и B.".into());
+    }
+    if !s.allow_negative && ki < 0.0 {
+        return Err("При W(0) < 0 требуется разрешить отрицательные коэффициенты ПИД.".into());
+    }
     let mut out = Vec::new();
-    let mut points=Vec::with_capacity(count as usize);
-    for i in 0..count as usize {
-        let omega = s.start+i as f64*s.step;
+    let mut points=Vec::with_capacity(count);
+    let last = (count - 1) as f64;
+    let aligned = last > 0.0 && ((s.end-s.start)/s.step - last).abs()
+        <= 8.0 * f64::EPSILON * last.max(1.0);
+    for i in 0..count {
+        let omega = if aligned && i + 1 == count { s.end } else { s.start + i as f64 * s.step };
         let jw = C::new(0.0,omega);
         let w = eval(b,jw)/eval(a,jw);
         let r = C::from_polar(1.0/s.gain,(-180.0+s.phase_deg).to_radians())/w;
@@ -75,23 +104,20 @@ pub fn scan(b: &[f64], a: &[f64], s: Settings) -> Result<Scan, String> {
         if [pid.kp,pid.kd].iter().any(|v| !v.is_finite()) {
             points.push(ScanPoint{omega,pid:None,status:"undefined"});continue;
         }
-        if pid.kp<0.0 || pid.kd<0.0 {
+        if !s.allow_negative && (pid.kp<0.0 || pid.kd<0.0) {
             points.push(ScanPoint{omega,pid:Some(pid),status:"negative_pid"});continue;
         }
         let p = characteristic(b,a,pid);
-        if p.len()<2 || p.iter().any(|v| !v.is_finite()) {
+        if p.len() < a.len()+1 || p.iter().any(|v| !v.is_finite()) {
             points.push(ScanPoint{omega,pid:Some(pid),status:"undefined"});continue;
         }
         let poles = roots(&p);
         if poles.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
             points.push(ScanPoint{omega,pid:Some(pid),status:"undefined"});continue;
         }
-        if poles.iter().any(|z|z.re>=-1e-9){
+        let Some(project::Spectrum { eta, gamma, mu, .. }) = project::spectrum(&poles) else {
             points.push(ScanPoint{omega,pid:Some(pid),status:"unstable_or_boundary"});continue;
-        }
-        let eta = poles.iter().map(|z| -z.re).fold(f64::INFINITY,f64::min);
-        let gamma = poles.iter().map(|z| -z.re).fold(0.0,f64::max);
-        let mu = poles.iter().filter(|z| z.im.abs()>1e-8).max_by(|a,b| a.re.total_cmp(&b.re)).map_or(0.0,|z| z.im.abs()/(-z.re));
+        };
         let overshoot = if mu==0.0 {0.0} else {100.0*(-std::f64::consts::PI/mu).exp()};
         points.push(ScanPoint{omega,pid:Some(pid),status:"accepted"});
         out.push(Candidate {omega,pid,lower:3.0/gamma,upper:3.0/eta,overshoot});

@@ -103,6 +103,32 @@ pub fn margins(b:&[f64],a:&[f64],pid:Pid,start:f64,end:f64)->Result<Margins,Stri
     }
     Ok(out)
 }
+impl Margins {
+    /// Проверяем все найденные пересечения, включая повторные.
+    /// Отсутствие пересечения в конечном диапазоне не доказывает запас.
+    pub fn warnings(&self, s: crate::Settings) -> Vec<String> {
+        use crate::project::decimal;
+        let mut notes = Vec::new();
+        for (name, values, target, unit) in [
+            ("Амплитудный", &self.gain, s.gain, ""),
+            ("Фазовый", &self.phase, s.phase_deg, "°"),
+        ] {
+            match values.iter().min_by(|a,b| a.margin.total_cmp(&b.margin)) {
+                None => notes.push(format!("{name} запас не подтверждён. В диапазоне нет обнаруженных пересечений.")),
+                Some(c) if c.margin + 1e-9 * target.abs().max(1.0) < target => {
+                    notes.push(format!("{name} запас {}{unit} ниже заданного {}{unit} при ω = {} рад/с.",
+                        decimal(c.margin), decimal(target), decimal(c.omega)));
+                }
+                _ => {}
+            }
+        }
+        if self.singular {
+            notes.push("В диапазоне есть особые точки. Проверка запасов неполная.".into());
+        }
+        notes
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
